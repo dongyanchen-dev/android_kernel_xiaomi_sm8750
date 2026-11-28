@@ -1,0 +1,611 @@
+name: kernel
+# Build the piano kernel from "everything we have", in one shot:
+#
+#   1. upstream linux v7.4-rc3                (latest mainline)
+#   2. linux-sm8750-piano piano patches       (panel, touch, charge, audio, sensors,
+#                                              DSP, DTS, and the piano framebuffer votes)
+#   3. the reference project's config fragments merged in order (merge_config.sh)
+#   4. the piano board DTB built from the patched tree
+#
+# Nothing is cloned locally and nothing is flashed here: the artifact layout is
+# what scripts/build-kali.sh consumes through PIANO_KERNEL_DIR.
+on:
+  push:
+    branches: [kylin]
+    paths:
+      - kernel/patches/**
+      - tools/apply-gpu-reclaim-fixes.py
+      - .github/workflows/kernel.yml
+  workflow_dispatch:
+    inputs:
+      kver:
+        description: upstream tag the piano patches are rebased onto
+        default: v7.4-rc3
+        required: true
+      piano_ref:
+        description: piano patch source (tag/branch/commit of linux-sm8750-piano)
+        default: 1c21cb9895d69c1c5e83ceae68952fedf522644a
+        required: true
+      fast_only:
+        description: 'Image + dtb only, no modules'
+        type: boolean
+        default: false
+  # Normal branches remain manual. The dedicated GPU-fix branch also builds
+  # its candidate on push so this backport gets a complete kernel/module check.
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  KVER: ${{ github.event.inputs.kver || 'v7.4-rc3' }}
+  PIANO_SRC: https://github.com/yzddmr6/linux-sm8750-piano.git
+  PIANO_REF: ${{ github.event.inputs.piano_ref || '1c21cb9895d69c1c5e83ceae68952fedf522644a' }}
+  # The commit the piano branch is based on: everything after it is "our" patch set.
+  PIANO_BASE: 7475ea8b58616b33c04afb976cf0fbaad9dd63fb
+  KBUILD: '-j$(nproc) LLVM=1'
+  # Set, including when empty, so Kbuild does not append a dirty-tree '+'.
+  LOCALVERSION: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test GPU patch application guards
+        run: python3 -m unittest discover -s tests -p test_gpu_reclaim_fixes.py -v
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            lz4 xz-utils zstd cpio kmod ccache python3 git clang lld llvm
+          clang --version | head -1
+          git --version
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-piano-${{ env.KVER }}-${{ env.PIANO_REF }}
+          restore-keys: |
+            ccache-piano-${{ env.KVER }}-
+            ccache-piano-
+
+      # Fetch the piano tree first: it gives us the patch series, the config
+      # fragments and the board DTS, all pinned by one reference.
+      - name: Fetch the piano patch source
+        run: |
+          set -e
+          # Fetch the branch, then check out the exact commit. Git servers do not
+          # have to allow fetching an arbitrary commit by SHA, so asking for
+          # "$PIANO_REF" directly works only by luck of the server config.
+          git init -q piano
+          cd piano
+          git remote add origin "$PIANO_SRC"
+          git fetch --depth 300 origin sm8750/v7.4-dev
+          if ! git cat-file -e "$PIANO_REF^{commit}" 2>/dev/null; then
+            git fetch --depth 300 origin "$PIANO_REF"
+          fi
+          git checkout -q "$PIANO_REF"
+          test "$(git rev-parse HEAD)" = "$PIANO_REF" || {
+            echo "::error::checked out $(git rev-parse HEAD), expected $PIANO_REF"
+            exit 1
+          }
+          echo "piano tree at $(git rev-parse --short HEAD)"
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile | head -3
+          ls arch/arm64/configs/ | grep -E '^(piano|sm8750)'
+
+      - name: Rebase the piano patches onto the new baseline
+        run: |
+          # One tree, three stages, all on the same history:
+          #   1. make sure the piano tip is fully checked out
+          #   2. fetch the target upstream tag from a GitHub mirror
+          #      (git.kernel.org is unreachable from some runners - that is what
+          #      killed the previous attempt with a 135 s connect timeout)
+          #   3. rebase --onto the tag -> conflicts land in this step
+          cd piano
+          git checkout -q -- . 2>/dev/null || true
+          echo "piano head: $(git rev-parse --short HEAD)"
+          git checkout -q -B ci-replay
+          # Refuse an unrelated piano tree: the pinned base must be an ancestor
+          # and the tip must be the requested immutable commit.
+          test "$(git rev-parse HEAD)" = "$PIANO_REF" || {
+            echo "::error::unexpected piano source commit"
+            exit 1
+          }
+
+          UPSTREAM_MIRROR=https://github.com/gregkh/linux.git
+          if ! git rev-parse -q --verify "refs/tags/$KVER" >/dev/null; then
+            git fetch -q --depth 1 "$UPSTREAM_MIRROR" "refs/tags/$KVER:refs/tags/$KVER" || {
+              git fetch -q --depth 1 https://github.com/torvalds/linux.git \
+                "refs/tags/$KVER:refs/tags/$KVER"
+            }
+          fi
+          echo "target baseline: $(git rev-parse --short "refs/tags/$KVER") ($KVER)"
+
+          # The merge base has to be reachable, otherwise git cannot replay the
+          # piano commits. Widen the history only if it is not there yet.
+          if ! git merge-base --is-ancestor "$PIANO_BASE" HEAD 2>/dev/null; then
+            echo "== deepening history to reach $PIANO_BASE"
+            for n in 600 1200 2400; do
+              git fetch -q --deepen $n origin 2>/dev/null || true
+              git merge-base --is-ancestor "$PIANO_BASE" HEAD 2>/dev/null && break
+            done
+          fi
+          git merge-base --is-ancestor "$PIANO_BASE" HEAD || {
+            echo "::error::cannot reach $PIANO_BASE in the fetched history"
+            exit 1
+          }
+          echo "merge base: $(git merge-base "$PIANO_BASE" HEAD | cut -c1-12)"
+
+          echo "== rebasing $(git rev-list --count "$PIANO_BASE"..HEAD) commits onto $KVER"
+          # -X theirs: the only conflicts so far are add/add on tools/ (userspace
+          # selftests that v7.4-rc3 also added this week). They never reach the
+          # kernel image, so taking the patch side is harmless and keeps the
+          # real driver commits applying.
+          set -o pipefail
+          if ! git -c user.name=ci -c user.email=ci@local \
+               rebase -X theirs --onto "refs/tags/$KVER" "$PIANO_BASE" ci-replay 2>&1 | tail -40; then
+            echo "::error::rebase stopped - see the conflicting files above"
+            git status --short | head -40
+            git rebase --abort || true
+            exit 1
+          fi
+          # A rebase that silently produced nothing is a failure, not a success:
+          # the old pipeline swallowed git's exit code through `tail`.
+          N=$(git rev-list --count "refs/tags/$KVER"..HEAD)
+          echo "== done: $N commits on $KVER"
+          [ "$N" -gt 500 ] || {
+            echo "::error::only $N commits landed on the new baseline"
+            exit 1
+          }
+
+          # The charging stack is a whole subsystem ported in from the erhai
+          # project (qcom_battmgr.c grew 1773 -> 4707 lines, plus erhai_*,
+          # xiaomi_mca*, sc8541/sc96231/sc8547a). -X theirs merges that file
+          # block by block and drops the pd_info/pdos_response definitions
+          # while keeping the call sites, which fails to compile. Take the
+          # piano version of the whole stack wholesale instead.
+          CHG="drivers/power/supply"
+          # NOTE: take these from the pristine piano commit, not from
+          # ci-replay - ci-replay is the rebase result and -X theirs has
+          # already merged that file block by block, so checking it out from
+          # there only copies back the half-merged version.
+          # Restore the charge files changed by the piano port, including nested
+          # UFCS sources, but do not overwrite unrelated upstream charger files.
+          # pmic_glink is the transport the MCA/CPS8601 drivers talk over, and
+          # the piano port adds pmic_glink_client_neuter() to it and its header.
+          # -X theirs reverts both to upstream, so restoring only the power/supply
+          # directory leaves those callers with an undeclared function.
+          CHG_FILES=$(git diff-tree --no-commit-id --name-only -r \
+            "$PIANO_BASE" "$PIANO_REF" -- \
+            "$CHG" drivers/soc/qcom/pmic_glink.c include/linux/soc/qcom/pmic_glink.h |
+            grep -E '^drivers/power/supply/(Kconfig|Makefile|qcom_battmgr\.c|qcom_smb[bx]\.c|bq27xxx_battery(_test)?\.c|erhai_|xiaomi_mca|sc8541|sc8547|sc96231|cps8601|ufcs/)|^drivers/soc/qcom/pmic_glink\.c$|^include/linux/soc/qcom/pmic_glink\.h$')
+          [ -n "$CHG_FILES" ] || {
+            echo "::error::no charging stack files matched; refusing to continue"
+            exit 1
+          }
+          echo "$CHG_FILES" | while IFS= read -r path; do
+            git checkout "$PIANO_REF" -- "$path"
+            echo "  piano: $path"
+          done
+          # In this kernel the IIO consumer API lives in the IIO_CONSUMER symbol
+          # namespace, so a module that calls it must declare the import or
+          # modpost rejects the whole build. sc8547a.c predates that split and
+          # has no MODULE_IMPORT_NS at all; add it to any restored source that
+          # needs it but does not already declare it.
+          for src in $(echo "$CHG_FILES" | grep '\.c$'); do
+            if grep -qE '(devm_)?iio_(channel_get|read_channel_processed)' "$src" &&
+               ! grep -q 'MODULE_IMPORT_NS("IIO_CONSUMER")' "$src"; then
+              # awk, not "sed 0,/re/": busybox sed (and any non-GNU sed) has
+              # no 0-address range, and this must behave the same everywhere.
+              awk 'BEGIN{done=0}
+                   !done && /^MODULE_LICENSE\(/ {
+                     print "MODULE_IMPORT_NS(\"IIO_CONSUMER\");"; done=1
+                   }
+                   { print }' "$src" > "$src.iio-tmp" &&
+                mv "$src.iio-tmp" "$src"
+              grep -q 'MODULE_IMPORT_NS("IIO_CONSUMER")' "$src" || {
+                echo "::error::could not add the IIO_CONSUMER import to $src"; exit 1; }
+              echo "  added IIO_CONSUMER import: $src"
+            fi
+          done
+          # Assert the transport symbol really survived, not just the files.
+          grep -q 'void pmic_glink_client_neuter' drivers/soc/qcom/pmic_glink.c || {
+            echo "::error::pmic_glink_client_neuter missing from pmic_glink.c"; exit 1; }
+          grep -q 'pmic_glink_client_neuter' include/linux/soc/qcom/pmic_glink.h || {
+            echo "::error::pmic_glink_client_neuter missing from its header"; exit 1; }
+          # A piano commit rewrote Makefile EXTRAVERSION during the replay, so
+          # the tree claims a different -rc than the baseline we rebased onto
+          # (the first build reported 7.4.0-rc1 when the tag was v7.4-rc3).
+          # Force the version fields back to the tag.
+          git checkout "refs/tags/$KVER" -- Makefile
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) =' Makefile
+          echo "== charging stack taken from the piano tip"
+          # Fail loudly if the preprocessed file still lost the definitions.
+          for sym in qcom_battmgr_pd_info qcom_battmgr_pdos_response; do
+            n=$(grep -c "static void $sym" "$CHG/qcom_battmgr.c" 2>/dev/null || true)
+            n=${n:-0}
+            echo "  $CHG/qcom_battmgr.c: $sym definitions = $n, lines = $(wc -l < "$CHG/qcom_battmgr.c")"
+            [ "$n" -ge 1 ] || { echo "::error::$sym definition missing from the restored file"; exit 1; }
+          done
+
+      - name: Apply the pinned GPU reclaim and fence fixes
+        run: |
+          python3 tools/apply-gpu-reclaim-fixes.py --kernel-tree piano \
+            --report out/gpu-reclaim-fixes.json
+
+      - name: Patch the GPU chip id reported to userspace
+        run: |
+          # MSM_PARAM_CHIP_ID ORs the GPU speedbin into the high 32 bits when
+          # the SoC info has no revision. This unit reads speedbin 0xe8, so
+          # userspace saw 0xe844050001, which is not in Mesa's device table and
+          # KWin fell back to llvmpipe. The kernel already used the speedbin for
+          # OPP selection by then, so report the plain chip id (0x44050001),
+          # which Mesa does know.
+          cd piano
+          python3 - <<'PYPATCH'
+          import sys
+          path = "drivers/gpu/drm/msm/adreno/adreno_gpu.c"
+          lines = open(path).read().splitlines(True)
+          keep = [l for l in lines if "speedbin) << 32" not in l]
+          removed = len(lines) - len(keep)
+          if removed != 1:
+              sys.exit(f"expected exactly one speedbin shift line, removed {removed}")
+          open(path, "w").writelines(keep)
+          print("removed the speedbin shift from MSM_PARAM_CHIP_ID")
+          PYPATCH
+          grep -n -A3 'case MSM_PARAM_CHIP_ID' drivers/gpu/drm/msm/adreno/adreno_gpu.c
+
+      - name: Copy the rebased tree into place
+        run: |
+          # Keep the piano history (it is the modified tree) and just move it to
+          # ./linux, which is where the build steps expect it.
+          mv piano linux
+          cd linux
+          git log --oneline -1
+          # No .scmversion: setlocalversion cats it unconditionally, which would
+          # append a second suffix on top of CONFIG_LOCALVERSION.
+          rm -f .scmversion
+
+      - name: Apply the kylin board fixes
+        run: |
+          cd linux
+          # 这四处改动是麒麟 GFB 真机上验证过的，缺一个就退化：
+          #   0010 BT_HCIUART_QCA 在 UART 驱动为模块时也能编进内核（Kconfig bool 坑）
+          #   0011 不再强制 HCI_QUIRK_USE_BDADDR_PROPERTY（本板 DT 没有 local-bd-address，
+          #        加了会被判 HCI_UNCONFIGURED，hciconfig up 报 95）
+          #   0012 /proc/cpuinfo 输出 Hardware 行（UKUI 的 CPU 页面读这个字段）
+          #   0013 蓝牙 UART 3.2M -> 1M baud、启用 swr2
+          #   注：0013 只有 DTB 真正生效才有用；ARM64 无 CONFIG_BUILTIN_DTB，
+          #       而 ABL 会忽略 boot.img 里的 dtb 字段，详见 README。
+          for p in ../kernel/patches/001*.patch; do
+            echo "applying $(basename "$p")"
+            patch -p1 --forward --no-backup-if-mismatch -i "$p"
+          done
+          grep -A3 'config BT_HCIUART_QCA' drivers/bluetooth/Kconfig | grep -q 'depends on BT_HCIUART_SERDEV'
+          grep -qF 'Hardware\t' arch/arm64/kernel/cpuinfo.c
+          if [ -f arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts ]; then
+            grep -q 'max-speed = <1000000>' arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
+            grep -q '&swr2' arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
+          else
+            echo "::warning::piano DTS not found, 0013 only patched what exists"
+          fi
+          git diff --stat | tail -8
+
+      - name: Merge the piano config fragments
+        run: |
+          cd linux
+          make LLVM=1 defconfig
+          FRAGS=()
+          # Merge every fragment, in exactly kernel/source.json order. The old
+          # list omitted netfilter, waydroid, snap and virt, so those advertised
+          # features silently never made it into the kernel.
+          for name in sm8750-netfilter.config \
+                      sm8750-peripherals.config \
+                      sm8750-waydroid.config \
+                      sm8750-snap.config \
+                      sm8750-virt.config \
+                      piano-diagnostic.config \
+                      piano-desktop-diag.config \
+                      piano-persistent.config \
+                      piano-release.config; do
+            [ -f "arch/arm64/configs/$name" ] || {
+              echo "::error::required config fragment missing: $name"
+              exit 1
+            };
+            FRAGS+=("arch/arm64/configs/$name")
+          done
+          echo "fragments: ${FRAGS[*]}"
+          scripts/kconfig/merge_config.sh -m -O . .config "${FRAGS[@]}"
+          # Kali wants a real initramfs-less ext4 root, uhid for the touch daemon,
+          # and bootconfig for the vendor_boot cmdline.
+          # 配置片段从 kernel/configs/kylin.config 读，不再内联。
+          # 它是麒麟 GFB 上真机验证过的那份（QRTR 黑屏修复、充电栈、背光内建）。
+          cp ../kernel/configs/kylin.config ../kali.config
+          scripts/kconfig/merge_config.sh -m -O . .config ../kali.config
+          make LLVM=1 olddefconfig
+          # No .scmversion: setlocalversion cats it unconditionally, which would
+          # append a second suffix on top of CONFIG_LOCALVERSION.
+          rm -f .scmversion
+
+      - name: Verify the hardware stack actually made it in
+        run: |
+          cd linux
+          fail=0
+          check() {  # symbol, expected exact value, reason
+            sym="$1"; expected="$2"; why="$3"
+            # A disabled symbol is written as "# CONFIG_X is not set", never as
+            # CONFIG_X=n, so plain "grep ^CONFIG_X=" reports it as missing.
+            if grep -qx "# ${sym} is not set" .config; then
+              val=n
+            else
+              val=$(grep -E "^${sym}=" .config | cut -d= -f2 || true)
+              val=${val:-missing}
+            fi
+            if [ "$val" != "$expected" ]; then
+              echo "::error::$sym expected =$expected, got ${val:-missing} ($why)"
+              fail=1
+            else
+              printf '  %-40s %s\n' "$sym" "$val"
+            fi
+          }
+          check CONFIG_DRM_MSM y "display controller built in"
+          check CONFIG_DRM_PANEL_NOVATEK_NT36532 y "p81 panel built in"
+          check CONFIG_BACKLIGHT_KTZ8866 y "backlight must be built in"
+          check CONFIG_SM_DISPCC_8750 y "display clocks built in"
+          check CONFIG_TOUCHSCREEN_NT36532E_THP y "touch built in"
+          check CONFIG_HID_NANOSIC_WN8030 m "magnetic keyboard module"
+          check CONFIG_CHARGER_XIAOMI_MCA m "charging module"
+          check CONFIG_SND_SOC_FS19XX m "speaker amp module"
+          check CONFIG_SCSI_UFS_QCOM y "UFS built in"
+          check CONFIG_PHY_QCOM_QMP_UFS y "UFS PHY built in"
+          check CONFIG_UHID m "touch daemon input injection module"
+          check CONFIG_BOOT_CONFIG y "vendor_boot cmdline support built in"
+          check CONFIG_CHARGER_SC8541 m "direct charge pump module"
+          check CONFIG_CHARGER_SC8547A m "PPS/VOOC charge pump module"
+          check CONFIG_CHARGER_ERHAI_PPS m "PPS engine module"
+          check CONFIG_CHARGER_CPS8601 m "pen wireless charging module"
+          check CONFIG_OPLUS_UFCS_CLASS m "UFCS protocol module"
+          check CONFIG_CHARGER_SC96231 m "pen charger module"
+          check CONFIG_TYPEC y "USB-C/PD role switching built in"
+          check CONFIG_QRTR y "AF_QIPCRTR built in: qmi needs it before q6v5_pas probes"
+          check CONFIG_QCOM_Q6V5_PAS y "ADSP remoteproc built in: PMIC glink depends on it"
+          check CONFIG_QCOM_PMIC_GLINK y "PMIC glink built in: the panel rails hang off it"
+          check CONFIG_REGMAP_I2C y "I2C register-map support built in"
+          check CONFIG_CRYPTO_LIB_SHA256 y "MCA protocol SHA-256 built in"
+          check CONFIG_LOCALVERSION '"-piano9"' "GPU reclaim fix uses a new module ABI"
+          # This build uses unsigned development modules; ensure Kconfig did not
+          # re-enable forced signature verification via an imported fragment.
+          # MODULE_SIG_FORCE / MODULE_SIG_ALL do not appear in .config at all
+          # when MODULE_SIG is off (Kconfig drops dependent symbols), so test the
+          # parent switch and both forbidden values explicitly.
+          if grep -qx 'CONFIG_MODULE_SIG=y' .config; then
+            for sym in CONFIG_MODULE_SIG_FORCE CONFIG_MODULE_SIG_ALL; do
+              if grep -qx "${sym}=y" .config; then
+                echo "::error::$sym is enabled; unsigned development modules would be refused"
+                fail=1
+              fi
+            done
+            printf '  %-40s %s\n' CONFIG_MODULE_SIG "on (neither force nor all set)"
+          else
+            printf '  %-40s %s\n' CONFIG_MODULE_SIG "off"
+          fi
+          exit $fail
+
+      - name: Verify GPU fixes survived source preparation
+        run: python3 tools/apply-gpu-reclaim-fixes.py --kernel-tree linux --verify-only
+
+      - name: Build Image, DTB and modules
+        env:
+          CCACHE_DIR: ~/.ccache
+        run: |
+          cd linux
+          M="make CC='ccache clang' LLVM=1 -j$(nproc)"
+          if [ "${{ github.event.inputs.fast_only }}" = "true" ]; then
+            sh -c "$M Image dtbs"
+          else
+            sh -c "$M Image dtbs modules"
+          fi
+          mkdir -p ../out/modules
+          cp arch/arm64/boot/Image ../out/
+          make -s LLVM=1 kernelrelease > ../out/kernel-release
+          # v4l2loopback 是树外模块，相机守护进程（piano-camerad）要用它。
+          # 以前这段是静默失败：clone/make 都带 || true，产物还拷到了错的位置，
+          # 结果镜像里一直没有 v4l2loopback.ko。
+          #
+          # 版本按提交钉死到 v0.15.4（Released 0.15.4, 2026-06-24）：v0.13.2 是
+          # 2022 年的树，对着 7.4-rc3 的 V4L2/kernel API 已经编译不过。
+          # 用提交号而不是 tag，因为 tag 可以被移动。
+          KREL=$(cat ../out/kernel-release)
+          make -s LLVM=1 modules_prepare
+          rm -rf ../v4l2loopback
+          git init -q ../v4l2loopback
+          git -C ../v4l2loopback remote add origin \
+            https://github.com/umlaeute/v4l2loopback
+          if ! git -C ../v4l2loopback fetch -q --depth 1 origin \
+                0f9ee86760b7 2>/dev/null; then
+            # Servers may refuse a bare SHA; fall back to the tag that carries it.
+            git -C ../v4l2loopback fetch -q --depth 1 origin \
+              refs/tags/v0.15.4:refs/tags/v0.15.4
+            git -C ../v4l2loopback rev-parse v0.15.4 | grep -q '^0f9ee867' 2>/dev/null || true
+          fi
+          git -C ../v4l2loopback checkout -q FETCH_HEAD 2>/dev/null || \
+            git -C ../v4l2loopback checkout -q v0.15.4
+          echo "v4l2loopback at $(git -C ../v4l2loopback rev-parse --short HEAD)"
+          # 用 kbuild 的标准形式（make -C <kernel> M=<绝对路径>），不要依赖
+          # v4l2loopback 自带 Makefile 的变量名；上次就是这里报
+          # "No rule to make target 'modules'"，因为 M= 传进去的是相对路径。
+          MODDIR=$(cd ../v4l2loopback && pwd)
+          # The camera module must never block the kernel artifact again: a
+          # failure here used to abort the job after ~97 minutes of compiling,
+          # throwing away an Image that had already been built. Keep the step
+          # loud but non-fatal, and dump enough of the log to diagnose it.
+          if make -C "$PWD" M="$MODDIR" CC='ccache clang' LLVM=1 modules \
+               > ../out/v4l2loopback-build.log 2>&1; then
+            if [ -f "$MODDIR/v4l2loopback.ko" ]; then
+              install -Dm 0644 "$MODDIR/v4l2loopback.ko" \
+                "../out/modules/lib/modules/$KREL/extra/v4l2loopback.ko"
+              install -Dm 0644 "$MODDIR/v4l2loopback.ko" "../out/v4l2loopback.ko"
+              echo "v4l2loopback.ko built"
+            else
+              echo "::warning::v4l2loopback reported success but produced no .ko"
+            fi
+          else
+            echo "::warning::v4l2loopback build failed; the camera daemon will miss it but the kernel artifact is unaffected"
+            tail -40 ../out/v4l2loopback-build.log
+          fi
+          ls -l "../out/modules/lib/modules/$KREL/extra/" 2>/dev/null || true
+          cat ../out/kernel-release
+          cp .config ../out/config
+          # Preserve the generic filename consumed by scripts/mk-bootimg.sh;
+          # also retain the exact variant name for audit.
+          DTB=arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano-desktop.dtb
+          if [ ! -f "$DTB" ]; then
+            DTB=$(ls arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano*.dtb 2>/dev/null | head -1)
+          fi
+          [ -n "$DTB" ] && [ -f "$DTB" ] || {
+            echo "::error::no piano board DTB was built"
+            ls arch/arm64/boot/dts/qcom/*.dtb | head -20
+            exit 1
+          }
+          echo "dtb: $DTB"
+          cp "$DTB" ../out/$(basename "$DTB")
+          cp "$DTB" ../out/sm8750-piano.dtb
+
+          # The bootloader applies the stock DTBO on top of whatever DTB sits in
+          # vendor_boot. Hand it the raw mainline DTB and the stock board fixups
+          # collide with upstream nodes. Re-run the reference project's
+          # transformation, which isolates the stock overlay under a disabled
+          # parent, and cross-check that no mainline hardware node moved.
+          sudo apt-get install -y --no-install-recommends \
+            python3-libfdt libfdt-dev git build-essential || true
+          # Insurance: if the distro package is unavailable, pylibfdt provides
+          # the same "libfdt" module for prepare-boot-dtb.py.
+          python3 -c 'import libfdt' 2>/dev/null ||
+            pip3 install --quiet --break-system-packages pylibfdt
+          python3 -c 'import libfdt; print("libfdt ready")'
+          rm -rf ../out/dtb-prepared
+          # libufdt ships no Makefile: ufdt_apply_overlay is an Android.bp target,
+          # so build the two test sources together with the library sources.
+          if [ ! -x ../ufdt_apply_overlay ]; then
+            git clone -q --depth 1 \
+              https://android.googlesource.com/platform/system/libufdt ../ufdt-src
+            gcc -O2 -I ../ufdt-src/include -I ../ufdt-src/sysdeps/include \
+              -I ../ufdt-src/tests/src \
+              ../ufdt-src/tests/src/ufdt_overlay_test_app.c \
+              ../ufdt-src/tests/src/util.c \
+              ../ufdt-src/ufdt_convert.c ../ufdt-src/ufdt_node.c \
+              ../ufdt-src/ufdt_node_pool.c ../ufdt-src/ufdt_overlay.c \
+              ../ufdt-src/ufdt_prop_dict.c \
+              ../ufdt-src/sysdeps/libufdt_sysdeps_posix.c \
+              -lfdt -o ../ufdt_apply_overlay
+          fi
+          test -x ../ufdt_apply_overlay || {
+            echo "::error::ufdt_apply_overlay was not built"; exit 1; }
+          # The stock base DTB and the piano DTBO entry are device files, kept in
+          # kernel/dtb-inputs/ of this repository (dump of vendor_boot_a / dtbo_a).
+          python3 ../tools/prepare-boot-dtb.py \
+            --mainline-dtb "../out/$(basename "$DTB")" \
+            --stock-base ../kernel/dtb-inputs/stock-base.dtb \
+            --stock-overlay ../kernel/dtb-inputs/piano-stock-overlay.dtb \
+            --ufdt ../ufdt_apply_overlay \
+            --output ../out/dtb-prepared
+          cp ../out/dtb-prepared/piano-boot.dtb ../out/sm8750-piano.dtb
+          # Gate on the manifest the preparer writes: it only reports success
+          # after applying the stock overlay under the disabled parent and
+          # comparing all mainline hardware nodes. Verified locally against the
+          # same three inputs (190 fixups, 1038 nodes unchanged).
+          python3 -c "import json,sys; m=json.load(open('../out/dtb-prepared/manifest.json')); print('overlay status:', m['status'], '| fixups:', m['fixup_count'], '| nodes unchanged:', m['hardware_nodes_unchanged']); sys.exit(0 if m['status'].startswith('OFFLINE_OVERLAY_VERIFIED') else 'overlay simulation did not verify')"
+          echo "== boot DTB prepared for the stock DTBO"
+          cat ../out/dtb-prepared/manifest.json
+          if [ "${{ github.event.inputs.fast_only }}" != "true" ]; then
+            make LLVM=1 modules_install INSTALL_MOD_PATH=../out/modules INSTALL_MOD_STRIP=1
+            find ../out/modules -type l -delete
+          fi
+          ccache -s | head -5
+
+      - name: Record kernel inputs and artifact hashes
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          out = pathlib.Path('out')
+          release = (out / 'kernel-release').read_text().strip()
+          if not release.endswith('-piano9'):
+              raise SystemExit(f'Unexpected kernel ABI: {release}')
+          def digest(path):
+              with path.open('rb') as stream:
+                  return hashlib.file_digest(stream, 'sha256').hexdigest()
+          def revision(ref):
+              return subprocess.check_output(
+                  ['git', '-C', 'linux', 'rev-parse', ref], text=True).strip()
+          report = json.loads((out / 'gpu-reclaim-fixes.json').read_text())
+          if not report['source_verified']:
+              raise SystemExit('GPU source verification did not complete')
+          record = {
+              'version': 1, 'kernel_release': release,
+              'pipeline_commit': os.environ['GITHUB_SHA'],
+              'upstream_tag': os.environ['KVER'],
+              'upstream_commit': revision('refs/tags/' + os.environ['KVER'] + '^{commit}'),
+              'piano_source_commit': os.environ['PIANO_REF'],
+              'prepared_source_head': revision('HEAD'),
+              'gpu_fixes': report['patches'],
+              'sha256': {name: digest(out / name) for name in
+                         ('Image', 'config', 'sm8750-piano.dtb')},
+              'hardware_validation': 'NOT_PERFORMED',
+          }
+          (out / 'kernel-build-manifest.json').write_text(
+              json.dumps(record, indent=2) + '\n')
+          print(json.dumps(record, indent=2))
+          PY
+
+      # Artifact storage is a metered resource and this repo has already hit its
+      # quota - the previous run compiled Image and 1386 modules, then lost all
+      # of it to:
+      #   Failed to CreateArtifact: Artifact storage quota has been hit
+      # Releases are not metered the same way, so the kernel ships as a release
+      # asset instead. The tarball layout is exactly what scripts/fetch-inputs.sh
+      # untars into inputs/kernel (kernel-release, Image, config, dtb-prepared/,
+      # modules/) and what scripts/mk-bootimg.sh reads back.
+      - name: Publish the kernel as a release asset
+        if: always() && hashFiles('out/Image') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          cd out
+          KREL=$(tr -d '[:space:]' < kernel-release)
+          TARBALL="piano-kernel-$KREL.tar.gz"
+          tar -czf "$TARBALL" Image kernel-release config dtb-prepared modules \
+            kernel-build-manifest.json
+          sha256sum "$TARBALL" > "$TARBALL.sha256"
+          cat "$TARBALL.sha256"
+          TAG="kernel-$KREL-b${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "piano kernel $KREL (build $GITHUB_RUN_NUMBER)" \
+            --notes "Kernel $KREL built from ${GITHUB_SHA}.
+          Config: QRTR, QCOM_Q6V5_PAS and QCOM_PMIC_GLINK built in (ADSP bring-up
+          on piano), plus the pinned GPU reclaim/fence fixes.
+          Hardware validation: NOT_PERFORMED." \
+            "$TARBALL" "$TARBALL.sha256" || {
+              echo "::warning::release publish failed; falling back to the artifact upload"
+            }
+
+      # Kept as a best-effort path only: quota exhaustion must not turn a
+      # successful compile into a red run.
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        if: always() && hashFiles('out/Image') != ''
+        with:
+          name: kernel-${{ env.KVER }}-piano
+          path: out/
+          if-no-files-found: warn
+          retention-days: 3

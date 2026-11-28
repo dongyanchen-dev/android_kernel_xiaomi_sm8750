@@ -1,0 +1,14 @@
+diff --git a/arch/arm64/kernel/cpuinfo.c b/arch/arm64/kernel/cpuinfo.c
+--- a/arch/arm64/kernel/cpuinfo.c
++++ b/arch/arm64/kernel/cpuinfo.c
+@@ -267,6 +267,10 @@
+ 	seq_printf(m, "CPU part\t: 0x%03x\n", MIDR_PARTNUM(midr));
+ 	seq_printf(m, "CPU revision\t: %d\n\n", MIDR_REVISION(midr));
+ 
++	/* piano: ukui-control-center parses this line for the CPU name.
++	 * ARM64 has no "model name" and no "Hardware" by default, so the
++	 * settings panel shows "Unknown". */
++	seq_printf(m, "Hardware\t: %s\n", "Xiaomi Pad 8 Pro (SM8750)");
+ 	return 0;
+ }
+ 

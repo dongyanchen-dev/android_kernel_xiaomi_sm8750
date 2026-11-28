@@ -1,0 +1,19 @@
+diff --git a/drivers/bluetooth/btqca.c b/drivers/bluetooth/btqca.c
+--- a/drivers/bluetooth/btqca.c
++++ b/drivers/bluetooth/btqca.c
+@@ -705,8 +705,13 @@
+ 	}
+ 
+ 	bda = (struct hci_rp_read_bd_addr *)skb->data;
+-	if (!bacmp(&bda->bdaddr, &config->bdaddr))
+-		hci_set_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
++	/*
++	 * piano: do NOT force HCI_QUIRK_USE_BDADDR_PROPERTY here.
++	 * The firmware reports a valid address, but this quirk makes
++	 * hci_core expect local-bd-address in DT (absent on this
++	 * board), so the device is marked HCI_UNCONFIGURED and
++	 * hciconfig up fails with EOPNOTSUPP (95).
++	 */
+ 
+ 	kfree_skb(skb);
+ 

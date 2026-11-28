@@ -1,0 +1,28 @@
+diff --git a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts b/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
+--- a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
++++ b/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
+@@ -2031,7 +2031,7 @@
+ 		vddrfa1p9-supply = <&vreg_pmu_rfa_1p9>;
+ 
+ 		/* Baud index 0x11 (3.2 Mbaud) in every stock gngbtnv20 NVM. */
+-		max-speed = <3200000>;
++		max-speed = <1000000>;
+ 	};
+ };
+ 
+@@ -2137,4 +2137,15 @@
+ 		interrupt-controller;
+ 		#interrupt-cells = <2>;
+ 	};
++};
++
++/*
++ * piano: enable the VA-macro SoundWire controller.
++ * Upstream leaves swr2 disabled; without it the ADSP cannot enumerate
++ * the DMIC endpoints and arecord on hw:0,2 fails with -EIO.
++ * NOTE: this only takes effect if the DTB actually reaches the kernel;
++ * ARM64 has no CONFIG_BUILTIN_DTB and ABL ignores boot.img dtb fields.
++ */
++&swr2 {
++	status = "okay";
+ };
