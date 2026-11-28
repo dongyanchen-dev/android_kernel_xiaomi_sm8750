@@ -45,7 +45,7 @@ x86_64  宿主 → clang+llvm-18.1.8-x86_64-linux-gnu-ubuntu-22.04
 | flex | 2.5.35 | 2.6.4 | — | ✅ |
 | GNU make | 4.0 | 4.2.1 | — | ✅ |
 | GNU C (gcc) | 8.1 | 9.3.0 | — | ✅ |
-| pahole | 1.26（仅 BTF 需要） | 未安装（源自带 1.15，太老） | 未装 | ⚠️ `CONFIG_DEBUG_INFO_BTF` 关闭，不阻塞 |
+| pahole | 1.26（仅 BTF 需要） | 未安装（源自带 1.15，太老） | **从源码编 1.26**，`CONFIG_PAHOLE_VERSION=126` | ✅ 已补齐 |
 | libelf | 0.8.13 | 0.176 | — | ✅ |
 | kmod | 13 | 27 | — | ✅ |
 | perl | 5.10 | 5.30.0 | — | ✅ |
