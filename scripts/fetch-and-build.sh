@@ -21,14 +21,25 @@ SRC="$WORK/linux-sm8750-$PIN"
 
 mkdir -p "$WORK"
 
-# ---- 工具链 ----
-if [ -d "$WORK/llvm/clang+llvm-17.0.6-aarch64-linux-gnu/bin" ]; then
-  export PATH="$WORK/llvm/clang+llvm-17.0.6-aarch64-linux-gnu/bin:$PATH"
+# ---- 工具链（自动识别宿主架构，clang 本身就是交叉编译器）----
+HOST_ARCH="$(uname -m)"        # aarch64 | x86_64
+LLVM_VER="17.0.6"
+case "$HOST_ARCH" in
+  aarch64) LLVM_DIR="clang+llvm-$LLVM_VER-aarch64-linux-gnu" ;;
+  x86_64)  LLVM_DIR="clang+llvm-$LLVM_VER-x86_64-linux-gnu-ubuntu-22.04" ;;
+  *) echo "!! 未知宿主架构: $HOST_ARCH" >&2; exit 1 ;;
+esac
+
+if [ -d "$WORK/llvm/$LLVM_DIR/bin" ]; then
+  export PATH="$WORK/llvm/$LLVM_DIR/bin:$PATH"
 elif ! command -v clang >/dev/null; then
   echo "!! 找不到 clang；需要 LLVM 17+（clang 10 / gcc 9 编不出可启动的内核）" >&2
+  echo "   宿主 $HOST_ARCH 请下载: https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VER/$LLVM_DIR.tar.xz" >&2
+  echo "   解压到 $WORK/llvm/ 即可" >&2
   exit 1
 fi
-echo "== 工具链: $(clang --version | head -1)"
+echo "== 宿主: $HOST_ARCH   工具链: $(clang --version | head -1)"
+echo "== 目标: arm64（clang 交叉编译，无需额外交叉工具链）"
 
 # ---- 源码 ----
 if [ ! -d "$SRC" ]; then

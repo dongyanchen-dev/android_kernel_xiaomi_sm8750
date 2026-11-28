@@ -166,4 +166,5 @@ GPL-2.0-only。上游与第三方署名见 `THIRD_PARTY.md` 及各补丁头部�
 | [docs/REFERENCES.md](docs/REFERENCES.md) | 上游来源清单（版本/提交/贡献），以及哪些是"假来源" |
 | [docs/DEVICE-FACTS.md](docs/DEVICE-FACTS.md) | 硬件真值（屏幕/触控/音频/无线/充电/USB-C/分区），全部标注实测或原厂 DTB |
 | [docs/USERSPACE-FIXES.md](docs/USERSPACE-FIXES.md) | 麒麟桌面的逐条修复步骤（含命令、脚本位置、是否重启后保持） |
+| **[docs/BUILD-ENV.md](docs/BUILD-ENV.md)** | **构建环境** —— Windows/WSL2 怎么弄、交叉编译、资源需求、踩过的坑 |
 | [kernel/patches/README.md](kernel/patches/README.md) | 每个补丁的作用与应用注意事项 |
