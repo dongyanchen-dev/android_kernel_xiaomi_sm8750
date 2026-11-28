@@ -1,0 +1,43 @@
+#!/bin/sh
+# piano 热点频段切换
+#
+# 用法: piano-hotspot-band [auto|2.4|5]
+#   不带参数 -> 显示当前设置
+#
+# 背景: kylin-nm 的"网络频带"下拉是摆设（没传给 nmcli，NM 1.22 的
+#       `device wifi hotspot` 也不支持 --band），所以频段只能在这里控制。
+
+CFG_DIR="$HOME/.config/piano"
+CFG="$CFG_DIR/hotspot-band"
+mkdir -p "$CFG_DIR"
+
+BAND="${1:-}"
+
+if [ -z "$BAND" ]; then
+    echo "当前频段设置: $(cat "$CFG" 2>/dev/null || echo auto)"
+    echo "  auto = 自动避开 STA 所在频段（推荐）"
+    echo "  2.4  = 强制 2.4GHz"
+    echo "  5    = 强制 5GHz（需驱动支持 AP+VHT）"
+    echo ""
+    echo "当前 STA: $(iw dev wlp1s0 link 2>/dev/null | awk '/SSID|freq/{printf "%s ", $2}')"
+    echo "当前 AP : $(iw dev wlan1 info 2>/dev/null | awk '/ssid|channel/{printf "%s ", $2}' || echo '未开启')"
+    exit 0
+fi
+
+case "$BAND" in
+    auto|2.4|2|5|5g) ;;
+    *) echo "参数错误: $BAND (可选 auto / 2.4 / 5)" >&2; exit 1 ;;
+esac
+
+echo "$BAND" > "$CFG"
+echo "频段设置已更新: $BAND"
+
+# 如果热点正在运行，立即按新频段重启
+if pgrep -x hostapd >/dev/null 2>&1; then
+    SSID=$(iw dev wlan1 info 2>/dev/null | awk '/ssid/{print $2}')
+    [ -z "$SSID" ] && SSID=PianoHotspot
+    echo "热点正在运行，按新频段重启 ($SSID)..."
+    sudo /usr/local/bin/piano-hotspot "$SSID" "piano12345" "$BAND" 2>&1 | tail -3
+else
+    echo "热点未运行，下次开启时生效"
+fi

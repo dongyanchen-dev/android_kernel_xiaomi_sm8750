@@ -46,6 +46,8 @@
 | `tools/apply-gpu-reclaim-fixes.py` | 应用 `0001`/`0002` |
 | `scripts/mk-bootimg.sh` | 拼 boot 三件套 |
 | `scripts/fetch-and-build.sh` | **一条命令从零重建**（clone + 打补丁 + 合配置 + 编译） |
+| `usr/` | **用户态修复**：Xsession.d 脚本、nmcli/ukui-control-center wrapper、并发热点、fakecard、PA profile |
+| `docs/` | 问题清单、参考来源、设备真值、用户态修复手册 |
 | `reference/` | 不参与构建的参考材料（早期 DTS、p81 面板驱动、旧配置草稿、设备真值 JSON） |
 
 ⚠️ `reference/piano.config.legacy` 是历史草稿，**从未被读取**。真正的配置是 `kernel/configs/kylin.config`。
@@ -153,3 +155,15 @@ kernel 从 **offset 4096** 开始，末尾 512 字节是 `vbmeta`（`algo=0`，�
 ## 许可
 
 GPL-2.0-only。上游与第三方署名见 `THIRD_PARTY.md` 及各补丁头部。
+
+---
+
+## 文档索引
+
+| 文件 | 什么时候读 |
+|---|---|
+| **[docs/ISSUES.md](docs/ISSUES.md)** | **接手先读这个** —— 所有踩过的问题，按内核/用户态/构建分类，每条含现象、根因、证据、状态、建议 |
+| [docs/REFERENCES.md](docs/REFERENCES.md) | 上游来源清单（版本/提交/贡献），以及哪些是"假来源" |
+| [docs/DEVICE-FACTS.md](docs/DEVICE-FACTS.md) | 硬件真值（屏幕/触控/音频/无线/充电/USB-C/分区），全部标注实测或原厂 DTB |
+| [docs/USERSPACE-FIXES.md](docs/USERSPACE-FIXES.md) | 麒麟桌面的逐条修复步骤（含命令、脚本位置、是否重启后保持） |
+| [kernel/patches/README.md](kernel/patches/README.md) | 每个补丁的作用与应用注意事项 |

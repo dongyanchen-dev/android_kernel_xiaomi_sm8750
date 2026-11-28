@@ -16,7 +16,7 @@ set -euo pipefail
 
 WORK="${1:-$PWD}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-PIN=1c21cb9895d69c1c5e83ceae68952fedf522644a
+PIN="${PIANO_PIN:-1c21cb9895d69c1c5e83ceae68952fedf522644a}"
 SRC="$WORK/linux-sm8750-$PIN"
 
 mkdir -p "$WORK"
@@ -63,6 +63,9 @@ if [ -n "$FRAGS" ]; then
 fi
 echo "== merge kylin.config"
 scripts/kconfig/merge_config.sh -m -O . .config "$REPO/kernel/configs/kylin.config"
+
+echo "== merge piano-desktop-gfb.config"
+scripts/kconfig/merge_config.sh -m -O . .config "$REPO/kernel/configs/piano-desktop-gfb.config"
 make LLVM=1 ARCH=arm64 olddefconfig
 rm -f .scmversion
 
@@ -82,6 +85,11 @@ chk CONFIG_BT_HCIUART m
 chk CONFIG_BT_HCIUART_SERDEV y
 chk CONFIG_BT_HCIUART_QCA y
 chk CONFIG_SND_SOC_FS19XX m
+# 桌面 + GFB 5.4 兼容层
+chk CONFIG_ZSWAP y
+chk CONFIG_INPUT_MOUSEDEV y
+chk CONFIG_USB_CONFIGFS_F_FS y
+chk CONFIG_COMPAT y
 [ "$fail" -eq 0 ] || { echo "!! 配置校验失败" >&2; exit 1; }
 
 # ---- 编译 ----

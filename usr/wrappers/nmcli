@@ -1,0 +1,68 @@
+#!/bin/sh
+# piano: nmcli wrapper —— 把 UKUI 的"移动热点"(独占, 会断WiFi)
+# 劫持成并发热点 (Android 风格: STA 保持 + 独立 wlan1 vdev 做 AP)
+#
+# kylin-nm 原逻辑: nmcli device wifi hotspot ifname wlp1s0 con-name X ssid Y password Z
+#   → NM 会把 wlp1s0 切成 AP 模式，WiFi 断掉
+#
+# 现在的逻辑:
+#   创建 -> 调 /usr/local/bin/piano-hotspot (新建 wlan1 做 AP，wlp1s0 不动)
+#   关闭 -> 调 /usr/local/bin/piano-hotspot stop (删 wlan1)
+#   其它 nmcli 命令 -> 原样转发 /usr/bin/nmcli.real
+
+REAL=/usr/bin/nmcli.real
+HOTSPOT=/usr/local/bin/piano-hotspot
+ARGS="$*"
+
+# ---- 拦截 1: 创建热点 ----
+case "$ARGS" in
+  *"device wifi hotspot"*)
+      SSID=""; PASS=""; CNAME=""
+      prev=""
+      for a in "$@"; do
+          case "$prev" in
+              ssid)     SSID="$a" ;;
+              password) PASS="$a" ;;
+              con-name) CNAME="$a" ;;
+          esac
+          prev="$a"
+      done
+      # BAND: kylin-nm 的"网络频带"下拉没有传给 nmcli，统一用 auto（避开 STA 频段）
+      if [ -n "$SSID" ]; then
+          $HOTSPOT "$SSID" "$PASS" auto >/tmp/piano-hotspot.log 2>&1
+      else
+          $HOTSPOT "PianoHotspot" "piano12345" auto >/tmp/piano-hotspot.log 2>&1
+      fi
+      rc=$?
+      if [ $rc -eq 0 ]; then
+          # 造一个 NM 占位 profile，让 UI 能"看到"热点（autoconnect=no + wlan1 unmanaged，NM 不会去激活）
+          if [ -n "$CNAME" ]; then
+              $REAL connection delete "$CNAME" >/dev/null 2>&1
+              $REAL connection add type wifi ifname wlan1 con-name "$CNAME" \
+                    ssid "${SSID:-PianoHotspot}" autoconnect no >/dev/null 2>&1
+              $REAL connection modify "$CNAME" 802-11-wireless.mode ap >/dev/null 2>&1
+              [ -n "$PASS" ] && $REAL connection modify "$CNAME" \
+                    wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$PASS" >/dev/null 2>&1
+          fi
+          echo "Hotspot '${SSID:-PianoHotspot}' created concurrently (STA kept alive)"
+          exit 0
+      else
+          echo "Error: concurrent hotspot failed, see /tmp/piano-hotspot.log" >&2
+          exit 1
+      fi
+      ;;
+esac
+
+# ---- 拦截 2: 关闭热点（delete / down 名字里带 Hotspot 的连接） ----
+case "$ARGS" in
+  *"connection delete"*|*"connection down"*)
+      case "$ARGS" in
+        *[Hh]otspot*)
+            $HOTSPOT stop >/dev/null 2>&1
+            ;;
+      esac
+      ;;
+esac
+
+# ---- 其它: 原样转发 ----
+exec "$REAL" "$@"

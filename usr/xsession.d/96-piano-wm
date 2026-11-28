@@ -1,0 +1,8 @@
+#!/bin/sh
+# piano: ukui-kwin wrapper
+# - libxinitthreads: Mesa 24+ requires XInitThreads (Qt5.12 doesn't call it)
+# - Mesa 26 for Adreno 830
+export LD_PRELOAD=/usr/local/lib/libxinitthreads.so
+export LD_LIBRARY_PATH=/opt/piano/libglvnd/lib/aarch64-linux-gnu:/opt/piano/mesa-26.2.6/lib/aarch64-linux-gnu
+export LIBGL_DRIVERS_PATH=/opt/piano/mesa-26.2.6/lib/aarch64-linux-gnu/dri
+exec /usr/bin/ukui-kwin_x11 "$@"

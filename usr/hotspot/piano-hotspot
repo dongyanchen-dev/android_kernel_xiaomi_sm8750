@@ -1,0 +1,178 @@
+#!/bin/sh
+# piano 并发热点（STA + AP 同时工作，Android 风格）
+#
+# 用法：
+#   piano-hotspot [SSID] [PASS] [BAND]
+#     BAND: 2.4 | 5 | auto（默认 auto）
+#       auto = 跟随 STA 所在频段（5G 连的就发 5G，2.4G 连的就发 2.4G）
+#
+# 原理：
+#   ath12k 上报 interface combinations: total <= 2, #channels <= 2, STA/AP BI must match
+#   → 允许 1 STA + 1 AP，但必须在【不同信道】（同信道会 EBUSY，beacon 发不出去）
+#   → Android 的 SoftAP 也是这套 nl80211/hostapd 机制
+#
+# 关键坑：
+#   1. 新建 AP 接口默认继承主接口 MAC -> "Name not unique on network"（必须先改 MAC）
+#   2. iw 5.4 用 "type __ap"（不是 "type ap"）
+#   3. AP 与 STA 同信道 -> send_frame EBUSY，看起来"启动了"但实际不通
+#   4. 5GHz 在中国：36/40/44/48 + 149-165 可用；5260-5320 是 DFS/RADAR；5500+ DISABLED
+
+set -e
+
+AP_IF=wlan1
+AP_MAC=02:11:22:33:44:55
+STA_IF=wlp1s0
+AP_IP=10.42.0.1
+AP_SUBNET=10.42.0.0/24
+CONF=/etc/hostapd/piano-ap.conf
+
+SSID="${1:-PianoHotspot}"
+PASS="${2:-piano12345}"
+# 频段：命令行第三参 > 配置文件 ~/.config/piano/hotspot-band > auto
+BAND_REQ="${3:-}"
+if [ -z "$BAND_REQ" ]; then
+    BAND_REQ=$(cat "$HOME/.config/piano/hotspot-band" 2>/dev/null || echo auto)
+fi
+
+# ---------- stop 子命令：关闭热点并删除 AP 接口 ----------
+if [ "$1" = "stop" ]; then
+    pkill hostapd 2>/dev/null || true
+    pkill -f "dnsmasq.*$AP_IF" 2>/dev/null || true
+    sleep 1
+    iptables -t nat -D POSTROUTING -s "$AP_SUBNET" -o "$STA_IF" -j MASQUERADE 2>/dev/null || true
+    iptables -D FORWARD -i "$AP_IF" -o "$STA_IF" -j ACCEPT 2>/dev/null || true
+    iptables -D FORWARD -i "$STA_IF" -o "$AP_IF" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+    ip addr flush dev "$AP_IF" 2>/dev/null || true
+    ip link set "$AP_IF" down 2>/dev/null || true
+    # 删除 AP 接口，让网络设置里的"当前网卡"只显示真正的网卡
+    iw dev "$AP_IF" del 2>/dev/null || true
+    echo "hotspot stopped, $AP_IF removed"
+    exit 0
+fi
+
+# ---------- 读 STA 当前状态 ----------
+STA_FREQ=$(iw dev "$STA_IF" link 2>/dev/null | awk '/freq:/{print $2}')
+[ -z "$STA_FREQ" ] && STA_FREQ=0
+
+if [ "$STA_FREQ" -ge 5000 ] 2>/dev/null; then
+    STA_BAND=5
+    case "$STA_FREQ" in
+        5180) STA_CH=36 ;; 5200) STA_CH=40 ;; 5220) STA_CH=44 ;; 5240) STA_CH=48 ;;
+        5745) STA_CH=149 ;; 5765) STA_CH=153 ;; 5785) STA_CH=157 ;;
+        5805) STA_CH=161 ;; 5825) STA_CH=165 ;;
+        *)    STA_CH=0 ;;
+    esac
+elif [ "$STA_FREQ" -ge 2400 ] 2>/dev/null; then
+    STA_BAND=2
+    STA_CH=$(( (STA_FREQ - 2407) / 5 ))
+else
+    STA_BAND=0
+    STA_CH=0
+fi
+
+# ---------- 决定 AP 频段 ----------
+# auto 策略：避开 STA 所在频段（同频段会有邻道干扰，同信道直接 EBUSY）
+#    STA 在 5G   -> AP 走 2.4G（最干净）
+#    STA 在 2.4G -> AP 走 5G（2.4G 只有 3 个非重叠信道，挤在一起干扰大）
+#    STA 未连接  -> 2.4G（兼容性最好）
+case "$BAND_REQ" in
+    2.4|2|24) AP_BAND=2 ;;
+    5|5g|5G)  AP_BAND=5 ;;
+    *)
+        case "$STA_BAND" in
+            5) AP_BAND=2 ;;
+            2) AP_BAND=5 ;;
+            *) AP_BAND=2 ;;
+        esac
+        ;;
+esac
+
+# ---------- 决定 AP 信道（避开 STA 所在信道） ----------
+if [ "$AP_BAND" = "2" ]; then
+    AP_HW_MODE=g
+    # 2.4G 非重叠信道 1/6/11，避开 STA
+    for c in 6 1 11 3 9; do
+        [ "$c" != "$STA_CH" ] && { AP_CH=$c; break; }
+    done
+    [ -z "$AP_CH" ] && AP_CH=6
+else
+    AP_HW_MODE=a
+    # 5G 可用信道（中国）：36 40 44 48 149 153 157 161 165；避开 STA
+    for c in 36 40 44 48 149 153 157 161 165; do
+        [ "$c" != "$STA_CH" ] && { AP_CH=$c; break; }
+    done
+    [ -z "$AP_CH" ] && AP_CH=36
+fi
+
+# 密码不足 8 位 -> 开放网络（WPA2-PSK 要求 >= 8）
+WPA_BLOCK="auth_algs=1"
+if [ "${#PASS}" -ge 8 ]; then
+    WPA_BLOCK="wpa=2
+wpa_passphrase=$PASS
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP"
+fi
+
+# ---------- 1. 清理旧实例 ----------
+pkill hostapd 2>/dev/null || true
+pkill -f "dnsmasq.*$AP_IF" 2>/dev/null || true
+sleep 1
+
+# ---------- 2. 创建/复用 AP 接口 ----------
+if ! iw dev "$AP_IF" info >/dev/null 2>&1; then
+    iw phy phy0 interface add "$AP_IF" type __ap
+fi
+iw dev "$AP_IF" set type __ap 2>/dev/null || true
+sleep 1
+
+# ---------- 3. 改 MAC（否则与 STA 接口冲突） ----------
+ip link set "$AP_IF" down 2>/dev/null || true
+ip link set "$AP_IF" address "$AP_MAC"
+ip link set "$AP_IF" up
+sleep 1
+
+# ---------- 4. 配 IP ----------
+ip addr flush dev "$AP_IF" 2>/dev/null || true
+ip addr add "$AP_IP/24" dev "$AP_IF"
+
+# ---------- 5. 生成 hostapd 配置 ----------
+{
+    printf 'interface=%s\n'      "$AP_IF"
+    printf 'driver=nl80211\n'
+    printf 'ctrl_interface=/var/run/hostapd\n'
+    printf 'ssid=%s\n'           "$SSID"
+    printf 'hw_mode=%s\n'        "$AP_HW_MODE"
+    printf 'channel=%s\n'        "$AP_CH"
+    printf 'beacon_int=100\n'
+    printf 'ieee80211n=1\n'
+    [ "$AP_HW_MODE" = "a" ] && printf 'ieee80211ac=1\n'
+    printf '%s\n' "$WPA_BLOCK"
+} > "$CONF"
+
+# ---------- 6. 启动 hostapd ----------
+hostapd -B "$CONF"
+sleep 3
+
+if ! pgrep -x hostapd >/dev/null 2>&1; then
+    echo "ERROR: hostapd failed, see 'hostapd -dd $CONF'" >&2
+    exit 1
+fi
+
+# ---------- 7. DHCP ----------
+dnsmasq -i "$AP_IF" \
+    --dhcp-range=10.42.0.10,10.42.0.200,255.255.255.0,12h \
+    --dhcp-option=3,"$AP_IP" \
+    --dhcp-option=6,"$AP_IP" \
+    --no-resolv --server=223.5.5.5
+
+# ---------- 8. 转发 + NAT ----------
+sysctl -w net.ipv4.ip_forward=1 >/dev/null
+iptables -t nat -C POSTROUTING -s "$AP_SUBNET" -o "$STA_IF" -j MASQUERADE 2>/dev/null || \
+    iptables -t nat -A POSTROUTING -s "$AP_SUBNET" -o "$STA_IF" -j MASQUERADE
+iptables -C FORWARD -i "$AP_IF" -o "$STA_IF" -j ACCEPT 2>/dev/null || \
+    iptables -A FORWARD -i "$AP_IF" -o "$STA_IF" -j ACCEPT
+iptables -C FORWARD -i "$STA_IF" -o "$AP_IF" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+    iptables -A FORWARD -i "$STA_IF" -o "$AP_IF" -m state --state RELATED,ESTABLISHED -j ACCEPT
+
+echo "hotspot up: SSID=$SSID ${AP_HW_MODE}-band ch$AP_CH ($( [ "$AP_BAND" = 5 ] && echo 5GHz || echo 2.4GHz )), IP=$AP_IP"
+echo "             STA: $(iw dev $STA_IF link | awk '/SSID/{print $2}') @ ${STA_FREQ}MHz"

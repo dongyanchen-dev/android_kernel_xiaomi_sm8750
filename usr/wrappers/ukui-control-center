@@ -1,0 +1,9 @@
+#!/bin/sh
+# piano: ukui-control-center wrapper
+#   - libfakecard: 让 libaudio.so 能列出音频设备（伪造 PA card）
+#   - libxinitthreads: Mesa 24+ 要求（Qt5.12 不调用 XInitThreads）
+#   - Mesa 26: 唯一支持 Adreno 830 的版本
+export LD_PRELOAD=/usr/local/lib/libfakecard.so:/usr/local/lib/libxinitthreads.so
+export LD_LIBRARY_PATH=/opt/piano/libglvnd/lib/aarch64-linux-gnu:/opt/piano/mesa-26.2.6/lib/aarch64-linux-gnu
+export LIBGL_DRIVERS_PATH=/opt/piano/mesa-26.2.6/lib/aarch64-linux-gnu/dri
+exec /usr/bin/ukui-control-center.real "$@"

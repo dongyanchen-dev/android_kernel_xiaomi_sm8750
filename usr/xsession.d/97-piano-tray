@@ -1,0 +1,19 @@
+#!/bin/sh
+# piano: 桌面托盘启动
+# 关键点：
+#   1. XDG_SESSION_TYPE=x11 必须设置（ukui-sidebar/panel 靠它算屏幕尺寸，
+#      否则读到 0x1 导致窗口高度 -45 完全不可见）
+#   2. 所有托盘继承 10-piano-gpu 的 GPU 环境（LD_PRELOAD / LD_LIBRARY_PATH
+#      / LIBGL_DRIVERS_PATH），让它们走 Mesa 26 + Adreno 830 硬件加速，
+#      而不是系统 Mesa 20 的 swrast 软件渲染
+#   3. 如果某个程序带 file capability（如 cap_net_raw），内核会设 AT_SECURE=1
+#      并静默忽略所有 LD_* 变量 —— 那种情况必须 setcap -r 移除能力，否则
+#      它会加载系统旧版 Mesa 并 SIGSEGV
+
+export XDG_SESSION_TYPE=x11
+export XDG_CURRENT_DESKTOP=UKUI
+
+for a in kylin-nm ukui-bluetooth ukui-volume-control-applet-qt \
+         ukui-power-manager-tray ukui-sidebar ukui-settings-daemon; do
+    [ -x "/usr/bin/$a" ] && (setsid "/usr/bin/$a" >/dev/null 2>&1 &)
+done
