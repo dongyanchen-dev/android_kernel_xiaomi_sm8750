@@ -112,3 +112,50 @@ sudo cp usr/bin/piano-pa usr/bin/piano-sink-fix.sh usr/bin/bt-fixaddr.sh /usr/lo
 | 可用的 vendor_boot（vb2，含音频路由） | `/home/kylin/kbuild/vendor_boot_b-vb2.img`（md5 `4ad12c55…`） |
 | 原版 kylin-camera / libkylincamera | `/usr/bin/kylin-camera.orig`、`/usr/lib/aarch64-linux-gnu/libkylincamera.so.orig` |
 | 原版蓝牙固件 | `/lib/firmware/qca/*.ganges-bak` |
+
+---
+
+## 关于「升级 libpulse / 重编 Qt 音量托盘」的尝试（2026-11-30 02:00-04:00）
+
+### 直接替换 libpulse → 不可行
+
+PA 17 自带 `libpulse.so.0.24.3`（`/opt/pa17/lib/aarch64-linux-gnu/`），
+系统是 `libpulse.so.0.21.2`（13.99）。把 .so 换成 17 之后：
+
+```
+pactl info → 连接失败：协议错误
+```
+
+原因：系统里的 `pactl`、托盘、设置面板都是按 **13.99 的头文件**编译的，
+客户端的结构体布局和 17 不一致，解析服务器回复时越界/错位。
+**必须重编客户端，不能只换库。** 已回滚。
+
+### 重编 ukui-volume-control-applet-qt → 卡在 Qt 头文件冲突
+
+源码：`gitee.com/ubuntukylin/ukui-media`（含 `ukui-volume-control` 和
+`ukui-volume-control-applet-qt`）
+
+依次补齐了：`libmatemixer-dev`（实际装在 `/usr/include/mate-mixer/`）、
+`libglib2.0-dev`、`libdconf-dev`、`libcanberra-dev`、`libqt5svg5-dev`、
+`libkf5windowsystem-dev`、`qtmultimedia5-dev`（后两个因 libpulse 版本冲突
+需 `apt-get download` + `dpkg -i --force-depends` 安装）。
+
+最后卡在：
+
+```
+qobjectdefs.h:97:20: error: expected unqualified-id before 'public'
+```
+
+即 Qt 的 `signals`/`Q_SIGNALS` 宏与 mate-mixer / glib 头文件冲突。
+`-DQT_NO_KEYWORDS` + `-Dsignals=Q_SIGNALS` 无效（会二次展开出错）。
+
+**未完成**：18 个 .cpp 里 17 个已能编译，`ukmedia_device_switch_widget.cpp`
+和 `main.cpp`（都 include 了 matemixer）失败。
+
+### 结论
+
+想让设置面板「声音」页正常，需要：
+1. 用 PA17 头重编音量相关 Qt 程序（进行中，卡在 Qt/glib 宏冲突）
+2. 或者放弃这个页面，用 `pavucontrol`（GTK，独立于 libpulse 版本）
+
+短期内更现实：**用 pavucontrol 替代**，它自己带 libpulse 依赖，不受系统库版本影响。
