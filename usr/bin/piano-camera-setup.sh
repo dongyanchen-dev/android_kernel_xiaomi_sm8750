@@ -1,15 +1,16 @@
 #!/bin/sh
 # 配置 qcom-camss 媒体管线（后摄 / 前摄）
 #
-# 关键点（都是踩过的坑）：
-#   1) csid 只能有一个启用的输入，残留的 TPG / csiphy4 链接会让
+# 坑（都踩过）：
+#   1) csid 只能有一个启用的输入，残留的 TPG / 另一路 csiphy 链接会让
 #      STREAMON 直接 EPIPE
 #   2) 残留的 RDI 输出链接同样会让 pipeline 校验失败
-#   3) 传感器真实 Bayer 顺序是 SGBRG10（不是 SGRBG10）
-#   4) PIX 通路输出 YUYV8_1_5X8（对应 V4L2 的 NV12）
-#   5) subdev 编号每次开机都变，必须按名字找
+#   3) 后摄 Bayer 顺序 SGBRG10；前摄也是 SGBRG10
+#   4) 传感器实体名带 i2c 后缀（"s5kjn1 10-0010"），只写 "s5kjn1" 会 EINVAL
+#   5) 这台机器前后摄**共用 csid0**，切换时必须先摘掉另一路
+#   6) subdev 编号每次开机都变，必须按名字找
 #
-# 用法：piano-camera-setup.sh [rear|front]   默认 rear
+# 用法：piano-camera-setup.sh [rear|front]
 
 M=/dev/media0
 WHICH=${1:-rear}
@@ -23,6 +24,13 @@ find_subdev() {
     return 1
 }
 
+# 取带 i2c 后缀的完整实体名
+entity_name() {
+    media-ctl -p -d "$M" 2>/dev/null \
+        | sed -n "s/^- entity [0-9]*: \($1 [^ ]*\).*/\1/p" \
+        | head -1
+}
+
 if [ "$WHICH" = "front" ]; then
     SENSOR_N="ov32d40"; PHY="msm_csiphy4"; CSID="msm_csid0"
     PIX="msm_vfe0_pix"; W=3264; H=2448
@@ -31,15 +39,17 @@ else
     PIX="msm_vfe0_pix"; W=4080; H=3072
 fi
 F="SGBRG10_1X10/${W}x${H}"
+SNAME=$(entity_name "$SENSOR_N")
+[ -z "$SNAME" ] && SNAME="$SENSOR_N"
 
-# --- 1. 关掉所有可能的输入源（避免多输入）---
+# --- 1. 摘掉所有输入源（关键：前后摄共用 csid0）---
 for i in 0 1 2; do
     media-ctl -d "$M" --link "\"msm_tpg$i\":0->\"$CSID\":0[0]" 2>/dev/null
 done
 media-ctl -d "$M" --link "\"msm_csiphy4\":1->\"$CSID\":0[0]" 2>/dev/null
 media-ctl -d "$M" --link "\"msm_csiphy1\":1->\"$CSID\":0[0]" 2>/dev/null
 
-# --- 2. 关掉 RDI 输出链接（残留会让校验失败）---
+# --- 2. 摘掉 RDI 输出 ---
 for p in 1 2 3; do
     for v in 0 1 2 3 4; do
         media-ctl -d "$M" --link "\"$CSID\":$p->\"msm_vfe${v}_rdi$((p-1))\":0[0]" 2>/dev/null
@@ -48,12 +58,11 @@ done
 media-ctl -d "$M" --link "\"$CSID\":4->\"$PIX\":0[0]" 2>/dev/null
 sleep 0.3
 
-# --- 3. 启用本路链路 ---
+# --- 3. 启用本路 ---
 media-ctl -d "$M" --link "\"$PHY\":1->\"$CSID\":0[1]" 2>/dev/null
 media-ctl -d "$M" --link "\"$CSID\":4->\"$PIX\":0[1]" 2>/dev/null
 
-# --- 4. 全链路统一格式 ---
-SNAME="$SENSOR_N"
+# --- 4. 全链路统一格式（传感器用完整实体名）---
 media-ctl -d "$M" -V "\"$SNAME\":0[fmt:$F]" 2>/dev/null
 media-ctl -d "$M" -V "\"$PHY\":0[fmt:$F]" 2>/dev/null
 media-ctl -d "$M" -V "\"$PHY\":1[fmt:$F]" 2>/dev/null
@@ -73,4 +82,5 @@ if [ -n "$S" ]; then
 fi
 [ -n "$V" ] && v4l2-ctl -d /dev/v4l-subdev$V -c focus_absolute=300 2>/dev/null
 
-echo "$(date '+%H:%M:%S') camera($WHICH): sensor=subdev$S vcm=subdev$V" >> /var/log/piano-camera.log
+echo "$(date '+%H:%M:%S') camera($WHICH): sensor=$SNAME subdev$S vcm=subdev$V" >> /var/log/piano-camera.log
+echo "配置完成: $WHICH  sensor=$SNAME"

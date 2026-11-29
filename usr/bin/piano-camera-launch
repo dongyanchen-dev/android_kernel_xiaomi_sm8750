@@ -1,0 +1,6 @@
+#!/bin/sh
+# 系统相机入口：先配置 qcom-camss 管线，再启动 kylin-camera
+export DISPLAY="${DISPLAY:-:0}"
+export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
+sudo -n /usr/local/bin/piano-camera-setup.sh rear >/dev/null 2>&1
+exec /usr/bin/kylin-camera "$@"

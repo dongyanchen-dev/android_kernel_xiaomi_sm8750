@@ -132,3 +132,29 @@ App 只引用 13 个符号，其余功能它自己实现或根本没接。
 ### 前后摄切换
 已实现「请求设备变化时前后摄轮换」的逻辑，但因为前摄链路本身不通，
 切换后会是黑屏。
+
+## 最终状态（2026-11-30 02:20）
+
+### 已完成
+- 系统相机 App 从源码重编，不再崩溃
+- 自写 `libkylincamera.so` 兼容层（13 个符号）
+- **后摄**：实时预览、自动对焦、AWB、官方 CCM，颜色正确
+- 桌面图标 → `piano-camera-launch`（先配管线再启动 App）
+
+### 前摄：驱动层起不来
+```
+media-ctl -V "ov32d40 3-0010":0[...]   ← 实体名修正后不再报错
+csid0: csiphy4 [ENABLED] / csiphy1 []
+各节点格式统一为 SGBRG10_1X10/3264x2448
+→ STREAMON 仍然 -32，内核只有一句 "Failed to start media pipeline"
+```
+这台机器**前后摄共用 csid0**（不是参考仓库的 csid1），格式协商全部对齐后
+依然起不来，怀疑 ov32d40 的 mode/链路频率或 csiphy4 的配置有问题。
+需要从 `ov32d40.c` 和 DTS 的 `link-frequencies` 入手。
+
+### 仍是空实现
+`camera_start_record` / `camera_take_photo`（只存预览帧）/ `camera_*_contrl` / 音频
+
+### 已知限制
+- 进程被强杀后 CSI PHY 留在半流状态，STREAMON 一直 EPIPE，需断电复位
+- 夜间无补光时画面全黑（正常，没有红外）
