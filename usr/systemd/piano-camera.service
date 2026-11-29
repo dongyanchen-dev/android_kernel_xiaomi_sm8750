@@ -1,0 +1,11 @@
+[Unit]
+Description=Configure qcom-camss media pipeline for built-in cameras
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/piano-camera-setup.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,69 @@
+#!/bin/sh
+# piano-camera-select rear|front —— 切换内置摄像头
+#
+# 后摄：s5kjn1  -> msm_csiphy1 -> msm_csid0 pad4 -> msm_vfe0_pix -> /dev/video5
+# 前摄：ov32d40 -> msm_csiphy4 -> msm_csid0 pad4 -> msm_vfe0_pix -> /dev/video5
+#
+# 注意：
+#  1) csid0 上同时连着 csiphy1 / csiphy4 / tpg0..2 / vfe0_rdi0.. 等多条链路，
+#     **没用到的必须显式关闭**，否则 media_pipeline_start 校验不过返回 -EPIPE。
+#  2) s5kjn1 实际的媒体总线格式是 SGBRG10_1X10（不是 SGRBG），
+#     全链路必须对齐成同一个 code，否则同样 -EPIPE。
+
+M=/dev/media0
+[ -e "$M" ] || exit 1
+
+find_subdev() {
+    for i in $(seq 0 60); do
+        n=$(cat /sys/class/video4linux/v4l-subdev$i/name 2>/dev/null) || continue
+        case "$n" in $1*) echo "$i"; return 0;; esac
+    done
+    return 1
+}
+
+# 先把所有可能干扰的输入/输出链路关掉
+media-ctl -d "$M" --link '"msm_tpg0":0->"msm_csid0":0[0]' 2>/dev/null
+media-ctl -d "$M" --link '"msm_tpg1":0->"msm_csid0":0[0]' 2>/dev/null
+media-ctl -d "$M" --link '"msm_tpg2":0->"msm_csid0":0[0]' 2>/dev/null
+media-ctl -d "$M" --link '"msm_csid0":1->"msm_vfe0_rdi0":0[0]' 2>/dev/null
+media-ctl -d "$M" --link '"msm_csid0":2->"msm_vfe0_rdi1":0[0]' 2>/dev/null
+media-ctl -d "$M" --link '"msm_csid0":3->"msm_vfe0_rdi2":0[0]' 2>/dev/null
+
+case "$1" in
+front)
+    media-ctl -d "$M" --link '"msm_csiphy1":1->"msm_csid0":0[0]' 2>/dev/null
+    media-ctl -d "$M" --link '"msm_csiphy4":1->"msm_csid0":0[1]' 2>/dev/null
+    # 传感器实际格式
+    F=$(media-ctl -p -d "$M" 2>/dev/null | grep -A6 "ov32d40 3-0010" | grep -o "fmt:[A-Z0-9_]*" | head -1 | cut -d: -f2)
+    media-ctl -d "$M" -V '"msm_csiphy4":0[fmt:'"$F"'/3264x2448]' 2>/dev/null
+    media-ctl -d "$M" -V '"msm_csiphy4":1[fmt:'"$F"'/3264x2448]' 2>/dev/null
+    media-ctl -d "$M" -V '"msm_csid0":0[fmt:'"$F"'/3264x2448]' 2>/dev/null
+    media-ctl -d "$M" -V '"msm_csid0":4[fmt:'"$F"'/3264x2448]' 2>/dev/null
+    media-ctl -d "$M" -V '"msm_vfe0_pix":0[fmt:'"$F"'/3264x2448]' 2>/dev/null
+    media-ctl -d "$M" -V '"msm_vfe0_pix":1[fmt:YUYV8_1_5X8/3264x2448]' 2>/dev/null
+    ;;
+*)
+    media-ctl -d "$M" --link '"msm_csiphy4":1->"msm_csid0":0[0]' 2>/dev/null
+    media-ctl -d "$M" --link '"msm_csiphy1":1->"msm_csid0":0[1]' 2>/dev/null
+    S=$(find_subdev "s5kjn1")
+    if [ -n "$S" ]; then
+        v4l2-ctl -d /dev/v4l-subdev$S -c horizontal_flip=1 2>/dev/null
+        v4l2-ctl -d /dev/v4l-subdev$S -c vertical_flip=1 2>/dev/null
+        v4l2-ctl -d /dev/v4l-subdev$S -c analogue_gain=800 2>/dev/null
+        v4l2-ctl -d /dev/v4l-subdev$S -c exposure=3500 2>/dev/null
+    fi
+    V=$(find_subdev "dw9768")
+    [ -n "$V" ] && v4l2-ctl -d /dev/v4l-subdev$V -c focus_absolute=300 2>/dev/null
+    F="SGBRG10_1X10/4080x3072"
+    media-ctl -d "$M" -V '"msm_csiphy1":0[fmt:'"$F"']' 2>/dev/null
+    media-ctl -d "$M" -V '"msm_csiphy1":1[fmt:'"$F"']' 2>/dev/null
+    media-ctl -d "$M" -V '"msm_csid0":0[fmt:'"$F"']' 2>/dev/null
+    media-ctl -d "$M" -V '"msm_csid0":4[fmt:'"$F"']' 2>/dev/null
+    media-ctl -d "$M" -V '"msm_vfe0_pix":0[fmt:'"$F"']' 2>/dev/null
+    media-ctl -d "$M" -V '"msm_vfe0_pix":1[fmt:YUYV8_1_5X8/4080x3072]' 2>/dev/null
+    ;;
+esac
+
+media-ctl -d "$M" --link '"msm_csid0":4->"msm_vfe0_pix":0[1]' 2>/dev/null
+
+echo "$(date '+%H:%M:%S') select $1" >> /var/log/piano-camera.log
