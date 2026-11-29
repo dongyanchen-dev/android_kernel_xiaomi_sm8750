@@ -182,3 +182,35 @@ apt-get download pavucontrol + dpkg -i --force-depends
 **结论**：设置面板「声音」页那个空白不是必须修的 —— pavucontrol 提供了
 完整功能（回放/录音/输出设备/输入设备/配置五个页面）。
 之前 5300% 的问题来自 `libfakecard.so` 那条伪造 card 的歪路，不是版本本身。
+
+### 为什么「搞个兼容 2.31 的 16.1」也不行（最终结论）
+
+本机自编的 PA 17 (`/opt/pa17`) **本来就是用 glibc 2.31 编的**，
+所以"兼容 2.31"这一步已经满足。真正的问题是**客户端**：
+
+```
+$ ldd /usr/bin/pactl
+    libpulse.so.0           => ...       (换成 17)
+    libpulsecommon-13.99.so => ...       (13.99 构建时写死的依赖)
+```
+
+系统里的程序在链接时就把 `libpulsecommon-13.99.so` 写进了 NEEDED。
+把 `libpulse.so.0` 指向 17 之后，两个 common 库同时被加载：
+
+```
+libpulse.so.0 (17) ──需要──> libpulsecommon-17.0
+pactl          ──需要──> libpulsecommon-13.99
+                        ↑ 符号冲突 → "连接失败：协议错误"
+```
+
+**把 libpulsecommon-17 也装进去试过了，一样报错。**
+库没法单独换 —— 这就是 openKylin 必须整发行版一起编的原因。
+
+### 三条路，只有一条走得通
+
+| 方案 | 结果 |
+|---|---|
+| 装 openKylin 的 libpulse 16.1 | ❌ 要 glibc 2.38 |
+| 本机编 16.1/17 后换库 | ❌ libpulsecommon 冲突，除非重编**所有**客户端 |
+| 重编所有依赖 libpulse 的 Qt 程序 | ⚠️ 可行但工作量大（ukui-media 已卡在 Qt 宏冲突） |
+| **pavucontrol** | ✅ 已装，功能完整，数值正确 |
