@@ -323,3 +323,54 @@ openat("/opt/ucm2/conf.virt.d/XiaomiPad8Pro.conf") → ENOENT
 
 **推荐的稳妥路线其实是 2**：把 `HiFi.conf` 和 master 从 Syntax 4 降成 Syntax 2 语法，
 直接用系统 alsa-lib，避免版本分叉。
+
+---
+
+## ✅ 关键突破：UCM 本身已经能工作了（2026-11-30 02:35）
+
+自写 C 程序直接调 ALSA UCM API：
+
+```c
+snd_use_case_mgr_open(&mgr, "hw:0")  → 0 (ok)
+snd_use_case_get_list(mgr, "_verbs") → 2
+    verb[0] = HiFi
+    verb[1] = HiFi quality Music.
+```
+
+**结论**：`alsaucm` 命令行报的 `failed to get list verbs` 是它自己的用法问题，
+UCM 配置本身解析完全正常。
+
+### 必须的四件套环境变量
+
+```sh
+export LD_LIBRARY_PATH=/opt/alsa/lib                              # 自编 alsa-lib 1.2.12
+export ALSA_CONFIG_PATH=/usr/share/alsa/alsa.conf
+export ALSA_PLUGIN_DIR=/usr/lib/aarch64-linux-gnu/alsa-lib
+export ALSA_CONFIG_UCM2=/opt/ucm2                                 # 官方 ucm-conf 1.2.12 + 本机配置
+```
+
+### 剩余问题
+
+`snd_use_case_get_list(mgr, "_devices")` 返回 **-2**（未设 verb 时为空，正常），
+但 PA 的 `module-alsa-card` 仍报 `Failed to find a working profile`。
+
+说明 PA 在设置 verb 后枚举 device 时拿不到 device —— 需要检查
+`/opt/ucm2/XiaomiPad8Pro/HiFi.conf` 里的 `SectionDevice` 是否与
+本机 ALSA 控件名匹配（`PlaybackPCM "hw:XiaomiPad8Pro,0"` 我们已改成字面值）。
+
+### 下一步（精确）
+
+1. 写程序：`snd_use_case_mgr_open("hw:0")` → `snd_use_case_set(mgr,"_verb","HiFi")`
+   → 再 `get_list("_devices")`，看能否列出 device
+2. 若 device 为空 → 修 `HiFi.conf` 的 SectionDevice（控件名要和 `amixer -c 0` 对得上）
+3. device 列出来后 → PA 的 module-alsa-card 就能找到 profile → 创建 card
+4. 最后让钢琴 PA17 用上面四件套环境变量启动（改 `/usr/local/bin/piano-pa`）
+
+### 工作区清单
+
+| 路径 | 内容 |
+|---|---|
+| `/opt/alsa` | 自编 alsa-lib 1.2.12（支持 Syntax 4） |
+| `/opt/ucm2` | 官方 alsa-ucm-conf 1.2.12 + 本机 sm8750 配置 |
+| `/opt/mm17` | 自编 libmatemixer（用 PA17 头） |
+| `/tmp/ucmtest.c` | UCM API 直测程序（本轮用它定位的） |
