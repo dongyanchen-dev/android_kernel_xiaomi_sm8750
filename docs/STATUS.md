@@ -300,3 +300,26 @@ qtmultimedia5-dev  libkf5windowsystem-dev   # 这两个要 --force-depends 绕 l
 - `/opt/alsa` — 自编 alsa-lib 1.2.12
 - `/opt/ucm2` — 官方 UCM 1.2.12 + 本机 sm8750 配置
 - `/opt/mm17` — 自编 libmatemixer（用 PA17 头，实测也看不到 sink）
+
+### 最后一个卡点（strace 定位）
+
+`alsaucm -c XiaomiPad8Pro list verbs` 报 `No such file or directory`，
+strace 显示它在**枚举所有声卡**后放弃：
+
+```
+openat("/dev/snd/controlC0")        → 成功
+... 一路扫到 controlC31 ...
+openat("/opt/ucm2/conf.virt.d/XiaomiPad8Pro.conf") → ENOENT
+```
+
+即：`snd_card_next()` 枚举不到 card 0，或匹配卡名失败，
+最后去找 `conf.virt.d/<CardId>.conf`（虚拟卡配置）也没有。
+
+**下一步（明确）**：
+1. 在 `/opt/ucm2/conf.virt.d/` 建 `XiaomiPad8Pro.conf` 指向我们的配置
+   —— 这是 alsa-lib ≥1.2.10 给「非标准卡名」准备的兜底路径
+2. 若仍失败，改用 **Syntax 2** 重写 UCM（系统 alsa-lib 1.2.2 原生支持，
+   不需要自编库，风险最小）
+
+**推荐的稳妥路线其实是 2**：把 `HiFi.conf` 和 master 从 Syntax 4 降成 Syntax 2 语法，
+直接用系统 alsa-lib，避免版本分叉。
