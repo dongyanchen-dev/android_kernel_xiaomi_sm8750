@@ -4,15 +4,20 @@
  * 为什么自己写：
  *   - kylin-camera 链接 Qt5Multimedia，启动即 SIGSEGV（无符号，无法定位）
  *   - gst + ffplay 走管道路径，4080x3072@30fps = 564MB/s 全靠软件处理，卡顿
- *   - mainline 没有 3A，画面偏绿，需要在 YUV 域做白平衡
+ *   - mainline 没有 3A，需要自己做曝光 / 白平衡 / 对焦
  *
  * 做法：
- *   直接 V4L2 取 NV12 → 在 UV 平面做增益（等效白平衡）→ 最近邻缩放 →
+ *   直接 V4L2 取 NV12 → RGB 域白平衡 + 饱和度 + 色调映射 → 最近邻缩放 →
  *   XShm 送到 X11。只处理输出分辨率（~1M 像素/帧），30fps 无压力。
+ *
+ * 已实现的“伪 3A”（全部在主循环里按帧自适应）：
+ *   AE  —— 高光优先测光，先调曝光后调增益
+ *   AWB —— 固定通道增益（RGB 域 von Kries），实测 R×1.16 / B×1.30
+ *   AF  —— 启动时对比度爬山（粗扫 + 细扫），按 f 重新对焦
  *
  * 用法：
  *   piano-camera [后摄|前摄]
- *   按键：q 退出，s 切换前后摄
+ *   按键：q 退出  s 切换前后摄  f 重新对焦
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,10 +43,17 @@
 #define DST_H     900
 #define NBUF     4
 
-/* 白平衡：mainline 无 AWB，实测 G 比 R/B 高约 18%，
- * 在 YUV 域放大 U/V 即可抬 R/B 并压低 G */
-static float gain_u = 1.18f;
-static float gain_v = 1.18f;
+#define CID_FOCUS_ABSOLUTE 0x009a090a
+#define CID_ANALOGUE_GAIN  0x009e0903
+
+/* 白平衡：mainline 无 AWB，实测 G 比 R/B 高，用通道增益校正 */
+static float wb_r = 1.16f;
+static float wb_b = 1.30f;
+/* 饱和度：mainline 没有 CCM，TFE 输出的色度很弱，需要补回来 */
+static float saturation = 1.75f;
+
+static int sensor_fd = -1;
+static int vcm_fd = -1;
 
 struct buf { void *start; size_t len; };
 
@@ -52,12 +64,34 @@ static int xioctl(int fd, unsigned long req, void *arg)
     return r;
 }
 
+static int set_ctrl(int fd, unsigned id, int val)
+{
+    struct v4l2_control c;
+    c.id = id; c.value = val;
+    return xioctl(fd, VIDIOC_S_CTRL, &c);
+}
+
+/* 按名字在 /sys/class/video4linux 里找 subdev 编号 */
+static int find_subdev(const char *needle)
+{
+    char path[128], name[64];
+    for (int i = 0; i < 64; i++) {
+        snprintf(path, sizeof(path), "/sys/class/video4linux/v4l-subdev%d/name", i);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        if (fgets(name, sizeof(name), f) && strstr(name, needle)) {
+            fclose(f);
+            return i;
+        }
+        fclose(f);
+    }
+    return -1;
+}
 
 /* 色调映射：模拟 Android ISP 的高光软压缩。
  * mainline 线性输出，>255 直接削顶 -> 太阳直射一片死白。
  * 这里用软膝把 0.75 以上压进去，再把中间调提亮一点。 */
 static unsigned char tone_lut[256];
-static int tone_lut_ready = 0;
 
 static void build_tone_lut(void)
 {
@@ -68,12 +102,10 @@ static void build_tone_lut(void)
         int v = (int)(x * 255.0f + 0.5f);
         tone_lut[i] = v < 0 ? 0 : v > 255 ? 255 : v;
     }
-    tone_lut_ready = 1;
 }
 
 static void yuv2rgb_row(const unsigned char *y, const unsigned char *uv,
-                        unsigned char *out, int dst_w, int src_w,
-                        float gu, float gv)
+                        unsigned char *out, int dst_w, int src_w)
 {
     int step_x = src_w / dst_w;
     if (step_x < 1) step_x = 1;
@@ -82,10 +114,20 @@ static void yuv2rgb_row(const unsigned char *y, const unsigned char *uv,
         int Y = y[sx];
         int u = uv[(sx >> 1) * 2] - 128;
         int v = uv[(sx >> 1) * 2 + 1] - 128;
-        float U = u * gu, V = v * gv;
-        int R = (int)(Y + 1.402f * V);
-        int G = (int)(Y - 0.344f * U - 0.714f * V);
-        int B = (int)(Y + 1.772f * U);
+        int R = (int)(Y + 1.402f * v);
+        int G = (int)(Y - 0.344f * u - 0.714f * v);
+        int B = (int)(Y + 1.772f * u);
+
+        /* RGB 域白平衡（von Kries） */
+        R = (int)(R * wb_r);
+        B = (int)(B * wb_b);
+
+        /* 饱和度：以亮度为轴拉开色度（等效缺失的 CCM） */
+        int gray = (299 * R + 587 * G + 114 * B) / 1000;
+        R = gray + (int)(saturation * (R - gray));
+        G = gray + (int)(saturation * (G - gray));
+        B = gray + (int)(saturation * (B - gray));
+
         if (B < 0) B = 0; else if (B > 255) B = 255;
         if (G < 0) G = 0; else if (G > 255) G = 255;
         if (R < 0) R = 0; else if (R > 255) R = 255;
@@ -96,11 +138,92 @@ static void yuv2rgb_row(const unsigned char *y, const unsigned char *uv,
     }
 }
 
+/* 清晰度：中心区域的 |水平梯度| 之和。用于自动对焦。 */
+static long sharpness(const unsigned char *Y)
+{
+    long sum = 0;
+    int x0 = SRC_W / 4, x1 = SRC_W * 3 / 4;
+    int y0 = SRC_H / 4, y1 = SRC_H * 3 / 4;
+    for (int y = y0; y < y1; y += 8) {
+        const unsigned char *row = Y + (size_t)y * SRC_W;
+        for (int x = x0; x < x1; x += 2)
+            sum += abs((int)row[x] - (int)row[x + 1]);
+    }
+    return sum;
+}
+
+/* 取一帧并返回 Y 平面指针（跳过几帧让曝光/对焦稳定） */
+static const unsigned char *grab_frame(int fd, struct buf *bufs,
+                                       struct v4l2_plane *planes, int skip)
+{
+    struct v4l2_buffer b;
+    const unsigned char *last = NULL;
+    for (int i = 0; i <= skip; i++) {
+        memset(&b, 0, sizeof(b));
+        memset(planes, 0, NBUF * sizeof(*planes));
+        b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        b.memory = V4L2_MEMORY_MMAP;
+        b.m.planes = planes; b.length = 1;
+        if (xioctl(fd, VIDIOC_DQBUF, &b) < 0) continue;
+        last = bufs[b.index].start;
+        xioctl(fd, VIDIOC_QBUF, &b);
+    }
+    return last;
+}
+
+/* 自动对焦：粗扫 0..1023 步进 85，再在最佳点附近细扫 */
+static int autofocus(int fd, struct buf *bufs, struct v4l2_plane *planes)
+{
+    if (vcm_fd < 0) return -1;
+    int best_f = -1; long best_s = -1;
+
+    for (int f = 0; f <= 1023; f += 85) {
+        set_ctrl(vcm_fd, CID_FOCUS_ABSOLUTE, f);
+        const unsigned char *Y = grab_frame(fd, bufs, planes, 2);
+        if (!Y) continue;
+        long s = sharpness(Y);
+        if (s > best_s) { best_s = s; best_f = f; }
+    }
+    if (best_f < 0) return -1;
+
+    int lo = best_f - 85; if (lo < 0) lo = 0;
+    int hi = best_f + 85; if (hi > 1023) hi = 1023;
+    for (int f = lo; f <= hi; f += 17) {
+        set_ctrl(vcm_fd, CID_FOCUS_ABSOLUTE, f);
+        const unsigned char *Y = grab_frame(fd, bufs, planes, 2);
+        if (!Y) continue;
+        long s = sharpness(Y);
+        if (s > best_s) { best_s = s; best_f = f; }
+    }
+    set_ctrl(vcm_fd, CID_FOCUS_ABSOLUTE, best_f);
+    fprintf(stderr, "对焦完成: focus=%d 清晰度=%ld\n", best_f, best_s);
+    return best_f;
+}
+
 int main(int argc, char **argv)
 {
     const char *who = argc > 1 ? argv[1] : "后摄";
+    int is_front = strcmp(who, "前摄") == 0;
 
     build_tone_lut();
+
+    /* 传感器 / 对焦马达（失败就退化为固定值） */
+    int sidx = find_subdev(is_front ? "ov32d40" : "s5kjn1");
+    if (sidx >= 0) {
+        char p[64]; snprintf(p, sizeof(p), "/dev/v4l-subdev%d", sidx);
+        sensor_fd = open(p, O_RDWR);
+        if (sensor_fd < 0) fprintf(stderr, "警告: 打不开 %s（AE 失效）\n", p);
+    }
+    int vidx = find_subdev("dw9768");
+    if (vidx >= 0) {
+        char p[64]; snprintf(p, sizeof(p), "/dev/v4l-subdev%d", vidx);
+        vcm_fd = open(p, O_RDWR);
+        if (vcm_fd < 0) fprintf(stderr, "警告: 打不开 %s（AF 失效）\n", p);
+    }
+    if (sensor_fd >= 0) {
+        set_ctrl(sensor_fd, CID_ANALOGUE_GAIN, 192);
+        set_ctrl(sensor_fd, V4L2_CID_EXPOSURE, 2500);
+    }
 
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy) { fprintf(stderr, "无法打开 X display\n"); return 1; }
@@ -133,6 +256,13 @@ int main(int argc, char **argv)
     fmt.fmt.pix_mp.field = V4L2_FIELD_NONE;
     fmt.fmt.pix_mp.num_planes = 1;
     if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) { perror("S_FMT"); return 1; }
+    fprintf(stderr, "S_FMT 结果: %ux%u fmt=%c%c%c%c planes=%u sizeimage=%u\n",
+            fmt.fmt.pix_mp.width, fmt.fmt.pix_mp.height,
+            (fmt.fmt.pix_mp.pixelformat)&0xff,
+            ((fmt.fmt.pix_mp.pixelformat)>>8)&0xff,
+            ((fmt.fmt.pix_mp.pixelformat)>>16)&0xff,
+            ((fmt.fmt.pix_mp.pixelformat)>>24)&0xff,
+            fmt.fmt.pix_mp.num_planes, fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
 
     struct v4l2_requestbuffers req;
     memset(&req, 0, sizeof(req));
@@ -154,30 +284,21 @@ int main(int argc, char **argv)
         bufs[i].start = mmap(NULL, planes[0].length, PROT_READ | PROT_WRITE,
                              MAP_SHARED, fd, planes[0].m.mem_offset);
         if (bufs[i].start == MAP_FAILED) { perror("mmap"); return 1; }
+        if (xioctl(fd, VIDIOC_QBUF, &b) < 0) { perror("QBUF"); return 1; }
     }
-    for (unsigned i = 0; i < req.count; i++) {
-        struct v4l2_buffer b; memset(&b, 0, sizeof(b));
-        memset(planes, 0, sizeof(planes));
-        b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-        b.memory = V4L2_MEMORY_MMAP; b.index = i;
-        b.m.planes = planes; b.length = 1;
-        xioctl(fd, VIDIOC_QBUF, &b);
-    }
+
     enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     if (xioctl(fd, VIDIOC_STREAMON, &type) < 0) { perror("STREAMON"); return 1; }
 
-    fprintf(stderr, "相机就绪（%s）。q 退出，s 切换前后摄\n", who);
+    fprintf(stderr, "相机就绪（%s）。q 退出，s 切换前后摄，f 重新对焦\n", who);
 
-    int step_y = SRC_H / DST_H;
-    if (step_y < 1) step_y = 1;
-    unsigned char *row = malloc(DST_W * 4);
-    time_t t0 = time(NULL); int frames = 0;
+    autofocus(fd, bufs, planes);
+
+    double cur_exposure = 2500, cur_gain = 192;
+    unsigned long frames = 0;
+    time_t t0 = time(NULL);
 
     for (;;) {
-        fd_set fds; FD_ZERO(&fds); FD_SET(fd, &fds);
-        struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
-        if (select(fd + 1, &fds, NULL, NULL, &tv) <= 0) continue;
-
         struct v4l2_buffer b; memset(&b, 0, sizeof(b));
         memset(planes, 0, sizeof(planes));
         b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -187,13 +308,43 @@ int main(int argc, char **argv)
 
         const unsigned char *base = bufs[b.index].start;
         const unsigned char *Y = base;
-        const unsigned char *UV = base + SRC_W * SRC_H;
+        const unsigned char *UV = base + (size_t)SRC_W * SRC_H;
 
+        /* 自动曝光：高光优先测光（每 4 帧一次） */
+        if (sensor_fd >= 0 && (frames % 4) == 0) {
+            long sum = 0; int cnt = 0, clip = 0;
+            for (int yy = 0; yy < SRC_H; yy += 24)
+                for (int xx = 0; xx < SRC_W; xx += 24) {
+                    int v = Y[(size_t)yy * SRC_W + xx];
+                    sum += v; cnt++;
+                    if (v > 248) clip++;
+                }
+            int mean = (int)(sum / cnt);
+            int clip_pct = clip * 100 / cnt;
+
+            if (clip_pct > 1 || mean > 125) {
+                if (cur_exposure > 600) cur_exposure -= cur_exposure / 4 + 20;
+                else if (cur_gain > 32)  cur_gain -= cur_gain / 6 + 4;
+                else                     cur_exposure -= cur_exposure / 6 + 10;
+            } else if (mean < 80 && clip_pct == 0) {
+                if (cur_exposure < 4266) cur_exposure += cur_exposure / 5 + 30;
+                else if (cur_gain < 2048) cur_gain += cur_gain / 6 + 8;
+            }
+            if (cur_exposure > 4266) cur_exposure = 4266;
+            if (cur_exposure < 8)    cur_exposure = 8;
+            if (cur_gain > 2048)     cur_gain = 2048;
+            if (cur_gain < 32)       cur_gain = 32;
+            set_ctrl(sensor_fd, V4L2_CID_EXPOSURE, (int)cur_exposure);
+            set_ctrl(sensor_fd, CID_ANALOGUE_GAIN, (int)cur_gain);
+        }
+
+        int step_y = SRC_H / DST_H;
+        if (step_y < 1) step_y = 1;
         for (int y = 0; y < DST_H; y++) {
-            const unsigned char *sy = Y + (y * step_y) * SRC_W;
-            const unsigned char *suv = UV + ((y * step_y) / 2) * SRC_W;
+            const unsigned char *sy = Y + (size_t)(y * step_y) * SRC_W;
+            const unsigned char *suv = UV + ((size_t)(y * step_y) / 2) * SRC_W;
             unsigned char *dst = (unsigned char *)img->data + y * img->bytes_per_line;
-            yuv2rgb_row(sy, suv, dst, DST_W, SRC_W, gain_u, gain_v);
+            yuv2rgb_row(sy, suv, dst, DST_W, SRC_W);
         }
         XShmPutImage(dpy, win, DefaultGC(dpy, scr), img, 0, 0, 0, 0,
                      DST_W, DST_H, False);
@@ -207,23 +358,26 @@ int main(int argc, char **argv)
                 char k[8] = {0};
                 XLookupString(&e.xkey, k, sizeof(k), NULL, NULL);
                 if (k[0] == 'q') goto done;
+                if (k[0] == 'f') autofocus(fd, bufs, planes);
                 if (k[0] == 's') {
-                    int front = strcmp(who, "前摄") == 0;
                     char cmd[256];
                     snprintf(cmd, sizeof(cmd),
-                             "pkexec /usr/local/bin/piano-camera-select %s 2>/dev/null",
-                             front ? "rear" : "front");
+                             "sudo -n /usr/local/bin/piano-camera-select %s 2>/dev/null",
+                             is_front ? "rear" : "front");
                     system(cmd);
                     fprintf(stderr, "切换相机...\n");
                 }
             }
         }
         if (frames % 60 == 0 && time(NULL) - t0 > 0)
-            fprintf(stderr, "%.1f fps\n", frames / (double)(time(NULL) - t0));
+            fprintf(stderr, "%.1f fps  exp=%.0f gain=%.0f\n",
+                    frames / (double)(time(NULL) - t0), cur_exposure, cur_gain);
     }
 done:
     xioctl(fd, VIDIOC_STREAMOFF, &type);
     close(fd);
+    if (sensor_fd >= 0) close(sensor_fd);
+    if (vcm_fd >= 0) close(vcm_fd);
     XShmDetach(dpy, &shm);
     XDestroyImage(img);
     shmdt(shm.shmaddr);
