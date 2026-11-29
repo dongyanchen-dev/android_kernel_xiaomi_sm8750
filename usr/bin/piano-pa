@@ -1,0 +1,14 @@
+#!/bin/sh
+# Piano PulseAudio 17.0 -- skip udev-detect (no UCM for sm8750), manual alsa-sink.
+# 4 channels: the two KTZ/FourSemi amp pairs only work as one 4-channel TDM stream.
+B=/opt/pa17
+export XDG_RUNTIME_DIR=/run/user/1000
+exec $B/bin/pulseaudio -n \
+    --exit-idle-time=-1 \
+    --dl-search-path=$B/lib/aarch64-linux-gnu/pulseaudio/modules \
+    -L module-native-protocol-unix \
+    -L module-always-sink \
+    -L module-device-restore \
+    -L module-bluetooth-policy \
+    -L module-bluetooth-discover \
+    -L "module-alsa-sink device=hw:0,0 sink_name=piano tsched=0 mmap=0 channels=4 channel_map=front-left,rear-left,front-right,rear-right"

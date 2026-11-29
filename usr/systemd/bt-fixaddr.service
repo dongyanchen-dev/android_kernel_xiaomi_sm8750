@@ -1,0 +1,12 @@
+[Unit]
+Description=Fix bluetoothd adapter identity after boot
+After=bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/bt-fixaddr.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

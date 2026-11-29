@@ -1,0 +1,13 @@
+[Unit]
+Description=Piano PulseAudio 17 (ALSA 4ch + bluez5)
+After=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/piano-pa
+Restart=always
+RestartSec=3
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+
+[Install]
+WantedBy=default.target

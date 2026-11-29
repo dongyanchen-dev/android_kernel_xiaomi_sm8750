@@ -1,0 +1,7 @@
+#!/bin/sh
+# 注意：本脚本被 Xsession source，绝对不能 exit，否则整个会话终止
+# （曾经因为写了 exit 0 导致登录后弹回登录框，形成登录循环）
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+systemctl --user start --no-block piano-pa.service 2>/dev/null || {
+    [ -x /usr/local/bin/piano-pa ] && /usr/local/bin/piano-pa >/dev/null 2>&1 &
+}

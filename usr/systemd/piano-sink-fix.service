@@ -1,0 +1,12 @@
+[Unit]
+Description=Ensure built-in speaker sink exists
+After=piano-pa.service
+Wants=piano-pa.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/piano-sink-fix.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=default.target
