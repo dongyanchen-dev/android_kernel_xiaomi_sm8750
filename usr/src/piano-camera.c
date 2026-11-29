@@ -53,8 +53,16 @@ static float wb_b = 1.30f;
 /* 每帧累加，用于 AWB 统计 */
 static double awb_sr = 0, awb_sg = 0, awb_sb = 0;
 static long   awb_n  = 0;
-/* 饱和度：mainline 没有 CCM，TFE 输出的色度很弱，需要补回来 */
-static float saturation = 1.75f;
+/* 色彩校正矩阵（CCM），Q10 定点，camera RGB -> sRGB。
+ * 数值来自社区 mainline 移植（yzddmr6/xiaomipad-8pro-mainline）,
+ * 他们对 stock 调校矩阵取平均得到：
+ *   rear  (s5kjn1): {1732,-667,-40,-230,1337,-82,-93,-989,2106}
+ *   front (ov32d40):{1649,-375,-251,-245,1525,-255,-169,-308,1501}
+ * 有了 CCM 之后饱和度就是 1:1，不需要再手调。 */
+static const int ccm_rear[9]  = { 1732, -667, -40, -230, 1337, -82, -93, -989, 2106 };
+static const int ccm_front[9] = { 1649, -375, -251, -245, 1525, -255, -169, -308, 1501 };
+static const int *g_ccm = ccm_rear;
+static float saturation = 1.0f;
 
 static int sensor_fd = -1;
 static int vcm_fd = -1;
@@ -139,6 +147,19 @@ static void yuv2rgb_block(const unsigned char *ybase, const unsigned char *uvbas
 
         R = (int)(R * wb_r);
         B = (int)(B * wb_b);
+        if (R < 0) R = 0; else if (R > 255) R = 255;
+        if (G < 0) G = 0; else if (G > 255) G = 255;
+        if (B < 0) B = 0; else if (B > 255) B = 255;
+
+        /* 色彩校正矩阵：相机 RGB -> sRGB（Q10） */
+        {
+            int r0 = (g_ccm[0] * R + g_ccm[1] * G + g_ccm[2] * B) >> 10;
+            int g0 = (g_ccm[3] * R + g_ccm[4] * G + g_ccm[5] * B) >> 10;
+            int b0 = (g_ccm[6] * R + g_ccm[7] * G + g_ccm[8] * B) >> 10;
+            R = r0 < 0 ? 0 : r0 > 255 ? 255 : r0;
+            G = g0 < 0 ? 0 : g0 > 255 ? 255 : g0;
+            B = b0 < 0 ? 0 : b0 > 255 ? 255 : b0;
+        }
 
         int gray = (299 * R + 587 * G + 114 * B) / 1000;
         R = gray + (int)(saturation * (R - gray));
@@ -239,6 +260,7 @@ int main(int argc, char **argv)
     int is_front = strcmp(who, "前摄") == 0;
 
     build_tone_lut();
+    g_ccm = is_front ? ccm_front : ccm_rear;
 
     /* 传感器 / 对焦马达（失败就退化为固定值） */
     int sidx = find_subdev(is_front ? "ov32d40" : "s5kjn1");
