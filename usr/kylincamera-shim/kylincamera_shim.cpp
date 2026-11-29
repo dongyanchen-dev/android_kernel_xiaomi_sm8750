@@ -137,6 +137,66 @@ protected:
         }
         shimlog("[shim] capture started %s %dx%d", m_dev.toLocal8Bit().constData(), W, H);
 
+        /* 自动对焦：对比度爬山（粗扫 + 细扫）。
+         * mainline 没有 3A，镜头停在任意位置都会糊，必须自己找焦点。 */
+        {
+            int vcm = -1;
+            char sp[64], nm[64];
+            for (int i = 0; i < 64; i++) {
+                snprintf(sp, sizeof(sp), "/sys/class/video4linux/v4l-subdev%d/name", i);
+                FILE *f = fopen(sp, "r");
+                if (!f) continue;
+                bool hit = false;
+                if (fgets(nm, sizeof(nm), f) && strstr(nm, "dw9768")) hit = true;
+                fclose(f);
+                if (hit) {
+                    snprintf(sp, sizeof(sp), "/dev/v4l-subdev%d", i);
+                    vcm = open(sp, O_RDWR);
+                    break;
+                }
+            }
+            if (vcm >= 0) {
+                int best_f = -1; long best_s = -1;
+                for (int step = 0; step < 2; step++) {
+                    int lo = step ? (best_f > 85 ? best_f - 85 : 0) : 0;
+                    int hi = step ? (best_f + 85 < 1023 ? best_f + 85 : 1023) : 1023;
+                    int inc = step ? 17 : 85;
+                    if (!step) best_s = -1;
+                    for (int fpos = lo; fpos <= hi; fpos += inc) {
+                        struct v4l2_control c = { 0x009a090a, fpos };
+                        ioctl(vcm, VIDIOC_S_CTRL, &c);
+                        /* 丢掉 2 帧让镜头稳定，再取 1 帧算清晰度 */
+                        long sharp = 0;
+                        for (int skip = 0; skip < 3; skip++) {
+                            struct v4l2_buffer b2; memset(&b2, 0, sizeof(b2));
+                            memset(planes, 0, sizeof(planes));
+                            b2.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+                            b2.memory = V4L2_MEMORY_MMAP;
+                            b2.m.planes = planes; b2.length = 1;
+                            if (xioctl(fd, VIDIOC_DQBUF, &b2) < 0) break;
+                            if (skip == 2) {
+                                const unsigned char *Yb = (const unsigned char *)bufs[b2.index].p;
+                                for (int yy = H / 4; yy < H * 3 / 4; yy += 8)
+                                    for (int xx = W / 4; xx < W * 3 / 4; xx += 2)
+                                        sharp += abs((int)Yb[(size_t)yy * W + xx] -
+                                                     (int)Yb[(size_t)yy * W + xx + 1]);
+                            }
+                            xioctl(fd, VIDIOC_QBUF, &b2);
+                        }
+                        if (sharp > best_s) { best_s = sharp; best_f = fpos; }
+                    }
+                }
+                if (best_f >= 0) {
+                    struct v4l2_control c = { 0x009a090a, best_f };
+                    ioctl(vcm, VIDIOC_S_CTRL, &c);
+                    shimlog("[shim] autofocus: focus=%d sharp=%ld", best_f, best_s);
+                }
+                usleep(300000);
+            } else {
+                shimlog("[shim] autofocus: 找不到 VCM");
+            }
+        }
+
         while (m_run) {
             struct v4l2_buffer b; memset(&b, 0, sizeof(b));
             memset(planes, 0, sizeof(planes));
@@ -147,12 +207,14 @@ protected:
 
             const unsigned char *Y  = (const unsigned char *)bufs[b.index].p;
             const unsigned char *UV = Y + (size_t)W * H;
-            /* 采集线程里直接降采样：显示端不需要 12MP，全尺寸处理会让 UI 卡死 */
-            const int STEP = 4;
+            /* 采集线程里直接降采样：显示端不需要 12MP，全尺寸处理会让 UI 卡死。
+             * 每个输出像素在 4x4 块内做 2x2 平均，避免点采样的锯齿。 */
+            const int STEP = 3;
             int DW = W / STEP, DH = H / STEP;
             QImage img(DW, DH, QImage::Format_RGB32);
 
-            float wb_r = 1.16f, wb_b = 1.30f;
+            /* 灰度世界自动白平衡（带阻尼），解决换光源就偏色 */
+            double sr = 0, sg = 0, sb = 0; long sn = 0;
             for (int dy = 0; dy < DH; dy++) {
                 int y = dy * STEP;
                 unsigned int *dst = (unsigned int *)img.scanLine(dy);
@@ -160,13 +222,14 @@ protected:
                 const unsigned char *urow = UV + (size_t)(y / 2) * W;
                 for (int dx = 0; dx < DW; dx++) {
                     int x = dx * STEP;
-                    int Yv = yrow[x];
-                    int Vv = urow[(x >> 1) * 2] - 128;      /* 驱动是 VU 顺序 */
-                    int Uv = urow[(x >> 1) * 2 + 1] - 128;
+                    /* 2x2 平均，降低点采样带来的噪点和锯齿 */
+                    int Yv = (yrow[x] + yrow[x+1] + yrow[x+W] + yrow[x+W+1] + 2) >> 2;  /* 2x2 平均 */
+                    int Uv = urow[(x >> 1) * 2] - 128;      /* 标准 UV 顺序 */
+                    int Vv = urow[(x >> 1) * 2 + 1] - 128;
                     int R = (int)(Yv + 1.402f * Vv);
                     int G = (int)(Yv - 0.344f * Uv - 0.714f * Vv);
                     int B = (int)(Yv + 1.772f * Uv);
-                    R = (int)(R * wb_r); B = (int)(B * wb_b);
+                    R = (int)(R * m_wb_r); B = (int)(B * m_wb_b);
                     R = R < 0 ? 0 : R > 255 ? 255 : R;
                     G = G < 0 ? 0 : G > 255 ? 255 : G;
                     B = B < 0 ? 0 : B > 255 ? 255 : B;
@@ -176,8 +239,18 @@ protected:
                     r2 = r2 < 0 ? 0 : r2 > 255 ? 255 : r2;
                     g2 = g2 < 0 ? 0 : g2 > 255 ? 255 : g2;
                     b2 = b2 < 0 ? 0 : b2 > 255 ? 255 : b2;
+                    if (Yv > 30 && Yv < 230) { sr += r2; sg += g2; sb += b2; sn++; }
                     dst[dx] = (0xffu << 24) | (g_tone[r2] << 16) | (g_tone[g2] << 8) | g_tone[b2];
                 }
+            }
+            /* 更新白平衡增益：把三通道均值拉平，单次最多变 10% */
+            if (sn > 500 && sr > 0 && sb > 0 && sg > 0) {
+                double mr = sr / sn, mg = sg / sn, mb = sb / sn;
+                double tr = m_wb_r * mg / mr, tb = m_wb_b * mg / mb;
+                if (tr < 0.5) tr = 0.5; if (tr > 3.0) tr = 3.0;
+                if (tb < 0.5) tb = 0.5; if (tb > 3.0) tb = 3.0;
+                m_wb_r = m_wb_r * 0.90 + tr * 0.10;
+                m_wb_b = m_wb_b * 0.90 + tb * 0.10;
             }
             if (m_mirror) img = img.mirrored(true, false);
 
@@ -199,6 +272,7 @@ private:
     volatile bool m_run = true;
     volatile bool m_mirror = false;
     int m_ccm[9] = { 1732, -667, -40, -230, 1337, -82, -93, -989, 2106 };
+    double m_wb_r = 1.16, m_wb_b = 1.30;
     QMutex m_lock;
     QImage m_img;
 };
@@ -229,7 +303,7 @@ void VideoDisplay::paintEvent(QPaintEvent *)
     QImage img = t->frame();
     if (img.isNull()) return;
     QSize sz = size();
-    QImage scaled = img.scaled(sz, Qt::KeepAspectRatio, Qt::FastTransformation);
+    QImage scaled = img.scaled(sz, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     p.drawImage((sz.width() - scaled.width()) / 2,
                 (sz.height() - scaled.height()) / 2, scaled);
 }
