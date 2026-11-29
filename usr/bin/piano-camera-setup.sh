@@ -24,8 +24,8 @@ find_subdev() {
 }
 
 if [ "$WHICH" = "front" ]; then
-    SENSOR_N="ov32d40"; PHY="msm_csiphy4"; CSID="msm_csid1"
-    PIX="msm_vfe1_pix"; W=3264; H=2448
+    SENSOR_N="ov32d40"; PHY="msm_csiphy4"; CSID="msm_csid0"
+    PIX="msm_vfe0_pix"; W=3264; H=2448
 else
     SENSOR_N="s5kjn1"; PHY="msm_csiphy1"; CSID="msm_csid0"
     PIX="msm_vfe0_pix"; W=4080; H=3072

@@ -93,3 +93,42 @@ sudo cp kylin-camera /usr/bin/
 | 对焦不准 | shim 里没实现 AF | 加**对比度爬山**（粗扫 85 步进 + 细扫 17 步进），实测 focus=527 sharp=284203 |
 
 最终效果：拖鞋编织纹理、地砖缝、门框细节都能看清，颜色自然。
+
+## 现状（2026-11-30 00:35）
+
+### ✅ 后摄：完整可用
+- 系统相机 App 启动、实时预览（帧差 2.3）
+- 自动对焦（focus=527，清晰度 284203）
+- 自动白平衡 + 官方 CCM + 色调映射
+- 颜色正确（蓝拖鞋显示蓝色、木门显示木色）
+
+### ⚠️ 前摄：链路不通
+```
+[shim] create 请求=/dev/video10 sys=msm_vfe2_video0
+Unable to setup formats: Invalid argument (22)
+VIDIOC_STREAMON returned -1 (Broken pipe)
+```
+- 拓扑：`ov32d40 -> msm_csiphy4 -> msm_csid0`（**和都后摄共用 csid0**，
+  不是参考仓库说的 csid1 —— 这台的设备树不同）
+- 已把 setup 脚本的前摄改成 csid0/vfe0_pix，但格式协商仍失败
+- 待查：ov32d40 的 mode/链路频率，csiphy4 是否支持 3264x2448 的 SGBRG10
+
+### ⚠️ 功能是"摆设"
+`libkylincamera` 兼容层里这些是空实现：
+| 函数 | 现状 |
+|---|---|
+| `camera_start_record` / `stop_record` | 返回 0，不录像 |
+| `camera_take_photo` | 保存当前**预览帧**，非全分辨率 |
+| `camera_set/get_contrl` | 返回 0，无实际控制 |
+| `camera_audio_*` | 无音频 |
+
+App 只引用 13 个符号，其余功能它自己实现或根本没接。
+
+### ⚠️ 强杀后必须重启
+进程被 SIGKILL 会留下 CSI PHY/传感器的半流状态，
+`STREAMON` 之后一直 EPIPE，**连热重启都可能清不掉**，需要彻底断电。
+正常退出（点窗口关闭按钮）不会。
+
+### 前后摄切换
+已实现「请求设备变化时前后摄轮换」的逻辑，但因为前摄链路本身不通，
+切换后会是黑屏。

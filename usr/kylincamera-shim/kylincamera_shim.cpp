@@ -23,6 +23,7 @@
 #include <QMutex>
 #include <QDebug>
 #include <QDateTime>
+#include <QFile>
 #include <stdarg.h>
 #include <stdio.h>
 #include <math.h>
@@ -49,6 +50,8 @@ static void shimlog(const char *fmt, ...)
 }
 
 /* ---------------- 全局状态 ---------------- */
+static bool g_is_front = false;
+static QString g_last_req;   /* 上一次请求的设备名 */
 static unsigned char g_tone[256];
 static bool g_tone_ready = false;
 
@@ -88,6 +91,7 @@ public:
     QImage frame() { QMutexLocker l(&m_lock); return m_img; }
     void setMirror(bool on) { m_mirror = on; }
     void setCcm(const int *m) { memcpy(m_ccm, m, sizeof(m_ccm)); }
+    void setVflip(bool on) { m_vflip = on; }
 
 protected:
     void run() override
@@ -252,7 +256,7 @@ protected:
                 m_wb_r = m_wb_r * 0.90 + tr * 0.10;
                 m_wb_b = m_wb_b * 0.90 + tb * 0.10;
             }
-            if (m_mirror) img = img.mirrored(true, false);
+            if (m_mirror || m_vflip) img = img.mirrored(m_mirror, m_vflip);
 
             {
                 QMutexLocker l(&m_lock);
@@ -271,6 +275,7 @@ private:
     QWidget *m_view = nullptr;
     volatile bool m_run = true;
     volatile bool m_mirror = false;
+    volatile bool m_vflip = false;
     int m_ccm[9] = { 1732, -667, -40, -230, 1337, -82, -93, -989, 2106 };
     double m_wb_r = 1.16, m_wb_b = 1.30;
     QMutex m_lock;
@@ -372,13 +377,68 @@ int KylinCamera::enum_device(V4l2DeviceInfo *device)
 
 VideoDisplay *KylinCamera::create(QWidget *parent, KylinCameraInfo *device)
 {
-    /* App 自己的设备列表可能指向 MPLANE-only 的 RDI 节点（如 video10），
-     * 那种节点开了流也会 EPIPE。这里一律用我们自己枚举出的可用节点。 */
-    V4l2DeviceInfo tmp;
-    memset(&tmp, 0, sizeof(tmp));
-    QString dev = "/dev/video5";
-    if (KylinCamera::enum_device(&tmp) == 0 && tmp.dev_path[0])
-        dev = QString::fromLocal8Bit(tmp.dev_path);
+    /* App 传给我们的可能是 camss 的 RDI 节点（MPLANE-only，开流会 EPIPE）。
+     * 做法：读它 /sys 里的名字判断属于哪个 VFE，再映射到同一个 VFE 的 PIX 节点。
+     *   vfe0 -> 后摄（s5kjn1）
+     *   vfe1 -> 前摄（ov32d40）
+     * 这样 App 切换前后摄时传不同设备，我们就能真的切过去。 */
+    QString dev;
+    if (device && device->devname[0]) {
+        QString req = (device->devname[0] == '/')
+                      ? QString::fromLocal8Bit(device->devname)
+                      : QString("/dev/") + QString::fromLocal8Bit(device->devname);
+
+        /* 取 /sys 名字 */
+        QString sysname;
+        QFile sf(QString("/sys/class/video4linux/%1/name")
+                 .arg(req.section('/', -1)));
+        if (sf.open(QIODevice::ReadOnly))
+            sysname = QString::fromLocal8Bit(sf.readLine()).trimmed();
+
+        int vfe = -1;
+        if (sysname.contains("vfe0")) vfe = 0;
+        else if (sysname.contains("vfe1")) vfe = 1;
+        shimlog("[shim] create 请求=%s sys=%s vfe=%d",
+                req.toLocal8Bit().constData(), sysname.toLocal8Bit().constData(), vfe);
+
+        char pth[64];
+        const char *want = (vfe == 1) ? "msm_vfe1_video3" : "msm_vfe0_video3";
+        QString mapped;
+        for (int i = 0; i < 64; i++) {
+            snprintf(pth, sizeof(pth), "/sys/class/video4linux/video%d/name", i);
+            QFile f(QString::fromLocal8Bit(pth));
+            if (!f.open(QIODevice::ReadOnly)) continue;
+            QString n = QString::fromLocal8Bit(f.readLine()).trimmed();
+            if (n.contains(want)) { mapped = QString("/dev/video%1").arg(i); break; }
+        }
+        /* App 请求的节点（如 msm_vfe2_video0）和真实摄像头没有一一对应关系，
+         * 这里用「请求的设备变了就前后摄轮换」来实现切换按钮。 */
+        if (!g_last_req.isEmpty() && req != g_last_req)
+            g_is_front = !g_is_front;
+        g_last_req = req;
+        if (vfe == 1) g_is_front = true;
+
+        const char *want2 = g_is_front ? "msm_vfe1_video3" : "msm_vfe0_video3";
+        QString mapped2;
+        char pth2[64];
+        for (int i = 0; i < 64; i++) {
+            snprintf(pth2, sizeof(pth2), "/sys/class/video4linux/video%d/name", i);
+            QFile f2(QString::fromLocal8Bit(pth2));
+            if (!f2.open(QIODevice::ReadOnly)) continue;
+            QString n2 = QString::fromLocal8Bit(f2.readLine()).trimmed();
+            if (n2.contains(want2)) { mapped2 = QString("/dev/video%1").arg(i); break; }
+        }
+        if (!mapped2.isEmpty()) dev = mapped2;
+        shimlog("[shim] -> %s (%s)", dev.toLocal8Bit().constData(),
+                g_is_front ? "front" : "rear");
+    }
+    if (dev.isEmpty()) {
+        V4l2DeviceInfo tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        dev = "/dev/video5";
+        if (KylinCamera::enum_device(&tmp) == 0 && tmp.dev_path[0])
+            dev = QString::fromLocal8Bit(tmp.dev_path);
+    }
 
     videoWiget = new VideoDisplay(parent, device);
     CamThread *t = new CamThread(dev, videoWiget, videoWiget);
