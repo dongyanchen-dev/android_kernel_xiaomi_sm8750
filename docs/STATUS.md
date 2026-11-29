@@ -214,3 +214,38 @@ pactl          ──需要──> libpulsecommon-13.99
 | 本机编 16.1/17 后换库 | ❌ libpulsecommon 冲突，除非重编**所有**客户端 |
 | 重编所有依赖 libpulse 的 Qt 程序 | ⚠️ 可行但工作量大（ukui-media 已卡在 Qt 宏冲突） |
 | **pavucontrol** | ✅ 已装，功能完整，数值正确 |
+
+---
+
+## ✅ 重编 ukui-volume-control-applet-qt 成功（2026-11-30 07:30）
+
+### 卡了三个点，全部解决
+
+| 问题 | 原因 | 解法 |
+|---|---|---|
+| `signals` 宏冲突 | glib 的 `gdbusintrospection.h:155` 有成员叫 `**signals`，被 Qt 的 `#define signals Q_SIGNALS` → `public ...` 改坏 | `-DQT_NO_KEYWORDS` + 源码里 `signals/slots/emit` → `Q_SIGNALS/Q_SLOTS/Q_EMIT` |
+| `MateMixerStreamControlPrivate` incomplete | 代码访问 `control->priv->server_protocol_version`，`priv` 未导出 | 我们的 PA 是 protocol 35，`>= 34` 恒真，直接替换为 `1` |
+| `QtSingleApplication` 编不过 | 仓库自带的实现在 aarch64 上有平台文件缺失 | 它只做单实例检测，换成普通 `QApplication` |
+
+### 依赖清单（都得装，注意两点）
+
+```sh
+libmatemixer-dev     # 头文件实际在 /usr/include/mate-mixer/ 不是 libmatemixer/
+libglib2.0-dev  libdconf-dev（头在 /usr/include/dconf，需要 -I 那一层）
+libcanberra-dev  libqt5svg5-dev  libgsettings-qt-dev
+qtmultimedia5-dev  libkf5windowsystem-dev   # 这两个要 --force-depends 绕 libpulse 冲突
+```
+
+### 结果
+
+```
+托盘图标: 🔊 出现
+点击:     弹窗正常，位置在任务栏上方
+音量:     100%（正确！之前是 5300%）
+进程:     稳定运行，无 SIGABRT
+```
+
+### 重编脚本
+
+`scripts/build-volume-applet.sh` —— 从 `gitee.com/ubuntukylin/ukui-media` 拉源码后一键构建安装，
+原程序备份为 `ukui-volume-control-applet-qt.orig`。
