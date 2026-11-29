@@ -1,0 +1,114 @@
+# 当前状态总览（2026-11-30 01:30）
+
+一次性总账：这台 Xiaomi Pad 8 Pro（piano / SM8750）跑麒麟 GFB + mainline 内核，
+哪些问题已经闭环、哪些还开着。
+
+---
+
+## ✅ 已解决（能复现验证）
+
+| # | 问题 | 根因 | 验证 |
+|---|---|---|---|
+| 1 | **蓝牙扫不到任何设备** | mainline `btqca.c` 把 WCN7860 硬编码成 Ganges 家族固件，芯片实际是 **Brahma** | 扫描 0 → **18 个设备**；耳机 A2DP 出声、麦克风录制 159,960 采样点 |
+| 2 | **耳机麦克风不能录**（ENXIO） | QCA `QCA_CAP_HFP_HW_OFFLOAD` 把 SCO 音频引到非 HCI 私有通路 | 移除该能力，SCO 走标准 HCI |
+| 3 | **板载麦克风 EIO** | ① DTS 缺 `audio-routing` ② `VA_AIF1_CAP Mixer DEC0` 默认 off ③ `MultiMedia3 Mixer` 左声道 | 采样 144,000 / RMS 653 / 非零 93% |
+| 4 | **扬声器开机后消失** | PA 启动时 `hw:0,0` 未就绪，`-L module-alsa-sink` 失败且不重试 | `piano-sink-fix.service` |
+| 5 | **桌面登录循环** | `95-piano-pa` 里写了 `exit 0`（Xsession 脚本是被 source 的） | 改为 `systemctl --user start --no-block` |
+| 6 | **系统相机 App 一开就崩** | 闭源 `libkylincamera.so` 选中 camss 的 RDI 节点（MPLANE-only），能力检查失败后不跳过 | 自写 ABI 兼容库，后摄预览可用 |
+| 7 | **相机出不了流**（EPIPE） | csid 只能一个输入；残留 TPG/RDI 链路未清 | `piano-camera-setup.sh` 显式清理 |
+| 8 | **相机颜色蓝黄颠倒** | 驱动 NV12 是标准 **UV** 顺序，之前按 VU 读 | 拖鞋蓝色恢复正常 |
+| 9 | **相机偏色** | 缺 AWB + 缺 CCM | 灰度世界 AWB + 官方 CCM（`{1732,-667,-40,...}`） |
+| 10 | **相机画面糊** | 输出分辨率 < 显示区 + 点采样 + 无 AF | 1360×1024 + 2×2 平均 + 对比度爬山 AF |
+| 11 | **desktop dock 太黑看不清** | 用的 `ukui-default`（深色） | 切 `ukui-white` |
+
+---
+
+## ❌ 还没解决
+
+### C1 前摄起不来（驱动层）
+
+```
+ov32d40 3-0010 → msm_csiphy4 → msm_csid0 → msm_vfe0_pix
+```
+
+- 格式已全部对齐：`SGBRG10_1X10/3264x2448`，实体名用完整 `ov32d40 3-0010`
+- 链路只剩一个输入（csiphy4），RDI 全部关闭
+- **`STREAMON` 仍返回 -32**，内核只有一句 `Failed to start media pipeline`
+- 关键发现：这台机器**前后摄共用 csid0**（参考仓库 `yzddmr6/xiaomipad-8pro-mainline`
+  说前摄走 csid1，不符合本机设备树）
+- 下一步：查 `drivers/media/i2c/ov32d40.c` 的 mode 表和 DTS 的 `link-frequencies`；
+  怀疑 csiphy4 的 lane 配置或 sensor mode 与实际不符
+
+### C2 系统相机「很多按钮是摆设」
+
+`libkylincamera` 兼容层里这些是空实现：
+
+| 函数 | 现状 |
+|---|---|
+| `camera_start_record` / `stop_record` | 返回 0，不录像 |
+| `camera_take_photo` | 存的是**预览帧**（1360×1024），不是 4080×3072 |
+| `camera_set_contrl` / `get_contrl` | 返回 0，亮度/对比度/饱和度无效 |
+| `camera_audio_*` | 无音频采集 |
+
+### C3 进程被强杀后相机必须断电复位
+
+`SIGKILL` 会在 CSI PHY / 传感器留下半流状态，之后 `STREAMON` 一直 `EPIPE`；
+`modprobe -r qcom_camss` 也清不掉，**要彻底断电**（长按电源）。
+正常退出（点窗口关闭按钮）不会触发。
+
+### C4 弹窗位置错乱（B7，早就定位了但没修）
+
+`ukui-panel` 的 D-Bus `GetPrimaryScreenGeometry` 返回**逻辑尺寸**：
+
+```
+返回: [0, 0, 1600, 1022, 0]
+应为: [0, 0, 3200, 2044, 0]
+```
+
+影响音量 / 电池 / 蓝牙 / 网络 / U 盘所有托盘弹窗，全部偏到屏幕中间偏左上。
+`LD_PRELOAD` hook `QDesktopWidget::screenGeometry` 无效（D-Bus 那层不受影响）。
+
+### C5 设置面板「声音」页设备下拉空白（B8）
+
+4 声道必须用 `module-alsa-sink`（`module-alsa-card` 在 sm8750 上 probe 全部失败），
+而它不创建 `pa_card`，设置面板就读不到。
+自写 `libfakecard.so` 能伪造 card，但 **libpulse 13.99 解析 PA 16.1 结构体错位**
+（音量显示 5300%）。治本要升 libpulse 到 16。
+
+### C6 硬件层无解
+
+| 项 | 原因 |
+|---|---|
+| 自动旋转 / 自动亮度 | 加速度计/光感在 SSC（Sensor Core）后面，mainline 无驱动，厂商 DTB 里根本没有对应节点 |
+| 夜间拍照 | 无红外补光，全黑 |
+| 板载麦只有左声道 | DSP 端口层 `MultiMedia3 Mixer` 第二路不可写 |
+
+---
+
+## ⚙️ 重刷后的恢复清单
+
+```sh
+# 1. 内核补丁
+git apply patches/0020-btqca-wcn7860-brahma.patch
+make LLVM=1 Image    # 刷 boot_b
+
+# 2. 蓝牙固件
+sudo ./usr/bin/piano-bt-firmware.sh
+
+# 3. 相机
+sudo ./usr/bin/piano-camera-setup.sh rear
+#    兼容库：usr/kylincamera-shim/ 编译后替换 /usr/lib/.../libkylincamera.so
+
+# 4. 音频/桌面自愈服务
+sudo cp usr/systemd/*.service /etc/systemd/system/
+sudo cp usr/bin/piano-pa usr/bin/piano-sink-fix.sh usr/bin/bt-fixaddr.sh /usr/local/bin/
+```
+
+## 关键备份位置
+
+| 内容 | 路径 |
+|---|---|
+| 原厂 vendor_boot | `/home/kylin/kbuild/vendor_boot_b-stock.img` |
+| 可用的 vendor_boot（vb2，含音频路由） | `/home/kylin/kbuild/vendor_boot_b-vb2.img`（md5 `4ad12c55…`） |
+| 原版 kylin-camera / libkylincamera | `/usr/bin/kylin-camera.orig`、`/usr/lib/aarch64-linux-gnu/libkylincamera.so.orig` |
+| 原版蓝牙固件 | `/lib/firmware/qca/*.ganges-bak` |
