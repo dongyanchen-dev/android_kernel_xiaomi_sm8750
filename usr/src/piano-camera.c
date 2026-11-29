@@ -66,9 +66,12 @@ static void yuv2rgb_row(const unsigned char *y, const unsigned char *uv,
         int R = (int)(Y + 1.402f * V);
         int G = (int)(Y - 0.344f * U - 0.714f * V);
         int B = (int)(Y + 1.772f * U);
-        out[x*4+0] = B < 0 ? 0 : B > 255 ? 255 : B;
-        out[x*4+1] = G < 0 ? 0 : G > 255 ? 255 : G;
-        out[x*4+2] = R < 0 ? 0 : R > 255 ? 255 : R;
+        if (B < 0) B = 0; else if (B > 255) B = 255;
+        if (G < 0) G = 0; else if (G > 255) G = 255;
+        if (R < 0) R = 0; else if (R > 255) R = 255;
+        out[x*4+0] = tone_lut[B];
+        out[x*4+1] = tone_lut[G];
+        out[x*4+2] = tone_lut[R];
         out[x*4+3] = 255;
     }
 }
@@ -76,6 +79,8 @@ static void yuv2rgb_row(const unsigned char *y, const unsigned char *uv,
 int main(int argc, char **argv)
 {
     const char *who = argc > 1 ? argv[1] : "后摄";
+
+    build_tone_lut();
 
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy) { fprintf(stderr, "无法打开 X display\n"); return 1; }
