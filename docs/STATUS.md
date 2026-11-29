@@ -159,3 +159,26 @@ qobjectdefs.h:97:20: error: expected unqualified-id before 'public'
 2. 或者放弃这个页面，用 `pavucontrol`（GTK，独立于 libpulse 版本）
 
 短期内更现实：**用 pavucontrol 替代**，它自己带 libpulse 依赖，不受系统库版本影响。
+
+### openKylin 官方包：glibc 硬阻断
+
+| | 版本 | glibc 要求 |
+|---|---|---|
+| openKylin nile/huanghe `libpulse0` | **16.1** | **libc6 >= 2.38** |
+| 麒麟 V10（本机） | 13.99 | glibc **2.31** |
+
+换 glibc 会整体搞死系统，所以 openKylin 的 PA 16.1 装不上。
+这也是为什么只能自编 PA 17（用本机 glibc 2.31 编译）。
+
+### 采用 pavucontrol 作为音量控制
+
+```
+apt-get download pavucontrol + dpkg -i --force-depends
+```
+- 用系统 libpulse 13.99 编译，但 **protocol 向后兼容**，连 PA 17 正常
+- 实测：回放页显示「内置音频 100% (0.00 dB)」—— 数值正确，不是 5300%
+- 已建 `/usr/share/applications/pavucontrol.desktop`（菜单名「音量控制」）
+
+**结论**：设置面板「声音」页那个空白不是必须修的 —— pavucontrol 提供了
+完整功能（回放/录音/输出设备/输入设备/配置五个页面）。
+之前 5300% 的问题来自 `libfakecard.so` 那条伪造 card 的歪路，不是版本本身。
