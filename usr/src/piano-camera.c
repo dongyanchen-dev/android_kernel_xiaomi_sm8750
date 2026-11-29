@@ -108,25 +108,38 @@ static void build_tone_lut(void)
     }
 }
 
-static void yuv2rgb_row(const unsigned char *y, const unsigned char *uv,
-                        unsigned char *out, int dst_w, int src_w)
+static void yuv2rgb_block(const unsigned char *ybase, const unsigned char *uvbase,
+                          unsigned char *out, int dst_w, int src_w,
+                          int step_x, int step_y)
 {
-    int step_x = src_w / dst_w;
-    if (step_x < 1) step_x = 1;
     for (int x = 0; x < dst_w; x++) {
-        int sx = x * step_x;
-        int Y = y[sx];
-        int u = uv[(sx >> 1) * 2] - 128;
-        int v = uv[(sx >> 1) * 2 + 1] - 128;
+        int x0 = x * step_x;
+        int Ys = 0, Us = 0, Vs = 0, n = 0;
+        for (int dy = 0; dy < step_y; dy++) {
+            const unsigned char *row = ybase + (size_t)dy * src_w;
+            const unsigned char *urow = uvbase + (size_t)(dy / 2) * src_w;
+            for (int dx = 0; dx < step_x; dx++) {
+                int sx = x0 + dx;
+                if (sx >= src_w) break;
+                Ys += row[sx];
+                /* 驱动给的 NV12 实际是 VU 顺序：先 V 后 U */
+                Vs += urow[(sx >> 1) * 2];
+                Us += urow[(sx >> 1) * 2 + 1];
+                n++;
+            }
+        }
+        if (!n) n = 1;
+        int Y = Ys / n;
+        int v = Vs / n - 128;
+        int u = Us / n - 128;
+
         int R = (int)(Y + 1.402f * v);
         int G = (int)(Y - 0.344f * u - 0.714f * v);
         int B = (int)(Y + 1.772f * u);
 
-        /* RGB 域白平衡（von Kries） */
         R = (int)(R * wb_r);
         B = (int)(B * wb_b);
 
-        /* 饱和度：以亮度为轴拉开色度（等效缺失的 CCM） */
         int gray = (299 * R + 587 * G + 114 * B) / 1000;
         R = gray + (int)(saturation * (R - gray));
         G = gray + (int)(saturation * (G - gray));
@@ -135,7 +148,7 @@ static void yuv2rgb_row(const unsigned char *y, const unsigned char *uv,
         if (B < 0) B = 0; else if (B > 255) B = 255;
         if (G < 0) G = 0; else if (G > 255) G = 255;
         if (R < 0) R = 0; else if (R > 255) R = 255;
-        /* AWB 统计：只取中间调，避开死黑和过曝 */
+
         if (Y > 30 && Y < 230) { awb_sr += R; awb_sg += G; awb_sb += B; awb_n++; }
         out[x*4+0] = tone_lut[B];
         out[x*4+1] = tone_lut[G];
@@ -181,6 +194,20 @@ static const unsigned char *grab_frame(int fd, struct buf *bufs,
 static int autofocus(int fd, struct buf *bufs, struct v4l2_plane *planes)
 {
     if (vcm_fd < 0) return -1;
+
+    /* 暗光保护：噪点会主导对比度指标，此时对焦必然跑偏 */
+    const unsigned char *probe = grab_frame(fd, bufs, planes, 3);
+    if (probe) {
+        long sum = 0; int cnt = 0;
+        for (int yy = 0; yy < SRC_H; yy += 32)
+            for (int xx = 0; xx < SRC_W; xx += 32) { sum += probe[yy * SRC_W + xx]; cnt++; }
+        int mean = cnt ? (int)(sum / cnt) : 0;
+        if (mean < 45) {
+            fprintf(stderr, "画面太暗（均值 %d），跳过自动对焦\n", mean);
+            return -1;
+        }
+    }
+
     int best_f = -1; long best_s = -1;
 
     for (int f = 0; f <= 1023; f += 85) {
@@ -363,11 +390,16 @@ int main(int argc, char **argv)
 
         int step_y = SRC_H / DST_H;
         if (step_y < 1) step_y = 1;
-        for (int y = 0; y < DST_H; y++) {
-            const unsigned char *sy = Y + (size_t)(y * step_y) * SRC_W;
-            const unsigned char *suv = UV + ((size_t)(y * step_y) / 2) * SRC_W;
-            unsigned char *dst = (unsigned char *)img->data + y * img->bytes_per_line;
-            yuv2rgb_row(sy, suv, dst, DST_W, SRC_W);
+        {
+            int step_x = SRC_W / DST_W;
+            if (step_x < 1) step_x = 1;
+            if (step_y < 1) step_y = 1;
+            for (int y = 0; y < DST_H; y++) {
+                const unsigned char *sy = Y + (size_t)(y * step_y) * SRC_W;
+                const unsigned char *suv = UV + ((size_t)(y * step_y) / 2) * SRC_W;
+                unsigned char *dst = (unsigned char *)img->data + y * img->bytes_per_line;
+                yuv2rgb_block(sy, suv, dst, DST_W, SRC_W, step_x, step_y);
+            }
         }
         XShmPutImage(dpy, win, DefaultGC(dpy, scr), img, 0, 0, 0, 0,
                      DST_W, DST_H, False);
