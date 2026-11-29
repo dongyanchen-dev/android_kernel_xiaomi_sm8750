@@ -6,6 +6,73 @@
 
 ---
 
+## 📌 2026-11-29 实机状态更新
+
+真机（`7.4.0-rc2-piano9`，clang 18.1.8 本地编译，Image 38 MB）实测结果：
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| **CPU 显示 Unknown** | ✅ **已修复** | `cpuinfo.c` 的 `Hardware` 行生效，`/proc/cpuinfo` 输出 `Xiaomi Pad 8 Pro (SM8750)` |
+| **蓝牙不能用** | ✅ **已修复** | ①固件必须放 `/lib/firmware/qca/`（本机 `/lib/firmware` 和 `/usr/lib/firmware` 是**两个目录**，不是符号链接）②`BT_HCIUART_QCA=y` 补丁。实测 `hci0 UP RUNNING`、8 秒扫到 58 条记录 |
+| **背光挂起后变 0** | ✅ 代码已修 | `ktz8866.c` 加 `.resume` 回调（先 `power_up` 再写亮度）。挂起测试未做 |
+| **swr2 被禁用** | ✅ **已修复** | 通过 `vendor_boot` 的 DTB 改 `status=okay`，`qcom-soundwire` 成功绑定；DMIC 引脚已复用 |
+| **麦克风 EIO** | ❌ **仍未解决** | 见下面 A5 的更新 |
+| **DTB 交付通道** | ✅ **已解决** | **DTB 在 `vendor_boot`**，不在 boot/dtbo/内建。详见 [DTB-DELIVERY.md](DTB-DELIVERY.md) |
+
+**两个反直觉的坑（都已实测）**：
+
+- `max-speed` **不能**从 3.2 Mbaud 改成 1 Mbaud —— 固件 NVM 里写死 3.2M，改了在固件下载阶段就超时（`QCA Failed to send TLV segment (-110)`）。蓝牙"每 28 分钟断一次"**不是波特率问题**。
+- `qcom,dout-ports` **不能**从 0 改成 1 —— 改了 `qcom-soundwire` probe 直接失败（`-75`）。保持 0，那条 `mismatch with controller (1)` 日志无害。
+
+### A5 麦克风 EIO —— 2026-11-29 排查到什么程度
+
+已经确认**都正常**的部分：
+
+```
+✅ swr2 驱动绑定 qcom-soundwire（改 vendor_boot DTB 之前是 disabled）
+✅ DMIC 引脚复用：dmic1~dmic4 的 clk/data 全部指向 7660000.codec
+   （/sys/kernel/debug/pinctrl/7760000.pinctrl/pinmux-pins）
+✅ 三个驱动全部 probe：tx_macro / va_macro / qcom-soundwire
+✅ ALSA 控件：VA DEC0 MUX=VA_DMIC，VA DMIC MUX0=DMIC0，MultiMedia3 Mixer=on
+✅ 声卡与 PCM：card0 = XiaomiPad8Pro，00-02 = MultiMedia3 Capture
+✅ DTB 里 va-dai-link 完整：cpu=<phandle 0x6e>，codec=<va_macro 0>，platform=<q6apm 0x1cc>
+```
+
+仍然失败：
+
+```
+arecord -D hw:0,2 -f S16_LE -r 48000 -c 2 -d 2 /tmp/m.wav
+→ pcm_read:2153: 读取错误：输入/输出错误 (EIO)
+→ 录音文件只有 44 字节（WAV 头）
+→ **内核零日志**（说明失败在 ADSP 固件内部，不在内核驱动）
+```
+
+`dmesg` 里唯一相关的一条：
+
+```
+va_macro 7660000.codec: supply vdd-micb not found, using dummy regulator
+```
+
+但这条**不是致命**的：驱动用的是 `SND_SOC_DAPM_REGULATOR_SUPPLY("vdd-micb", 0, 0)`，
+绑到 dummy regulator 只是空操作，DAPM 不会因此失败。
+
+**下一步建议的排查顺序**：
+
+1. **对比 Android 的 ADSP 拓扑**。Android 侧 `/vendor/etc/` 或 ADSP 固件目录里应该有
+   AudioReach 的 `.json`/`.bin` 拓扑，确认 VA capture 用哪个 port / module id。
+2. **核对 `q6apm` 的 LPASS dai 索引**。现在 `va-dai-link` 的 cpu dai 是 `<0x6e>`
+   （VA_CODEC_DMA_TX_0）。查 `drivers/soundwire/qcom.c` 和
+   `sound/soc/qcom/q6apm-lpass-dais.c` 里 port id 的定义，确认 0x6e 与这颗 ADSP 固件
+   的端口表对得上。
+3. **补真实的 `vdd-micb` 稳压器**。本机可用的 1.8 V LDO 有：
+   `vreg_l6b_1p8` / `vreg_l10b_1p8` / `vreg_l11b_1p8` / `vreg_l15b_1p8` / `vreg_l3f_1p8`。
+   主线上其它板子（x1-dell-thena、x1e80100-honor 等）用的是 `vreg_l1b_1p8` ——
+   **本机没有 l1b**，所以需要确认到底哪一路供 MICBIAS（**不要瞎试，可能给别的器件上电**）。
+4. **开 ADSP 侧日志**。内核 `dynamic_debug` 目录不存在（`/sys/kernel/debug/dynamic_debug`
+   未挂载），先 `mount -t debugfs none /sys/kernel/debug` 再试 `module q6apm +p`。
+
+---
+
 ## A. 内核 / 硬件
 
 ### A1 ✅ 开机约 31 秒后黑屏（系统其实还活着）

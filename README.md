@@ -48,6 +48,7 @@
 | `scripts/fetch-and-build.sh` | **一条命令从零重建**（clone + 打补丁 + 合配置 + 编译） |
 | `usr/` | **用户态修复**：Xsession.d 脚本、nmcli/ukui-control-center wrapper、并发热点、fakecard、PA profile |
 | `docs/` | 问题清单、参考来源、设备真值、用户态修复手册 |
+| **`docs/DTB-DELIVERY.md`** | **DTB 在 vendor_boot 的正确改法（本机唯一可行路径）** |
 | `reference/` | 不参与构建的参考材料（早期 DTS、p81 面板驱动、旧配置草稿、设备真值 JSON） |
 
 ⚠️ `reference/piano.config.legacy` 是历史草稿，**从未被读取**。真正的配置是 `kernel/configs/kylin.config`。
