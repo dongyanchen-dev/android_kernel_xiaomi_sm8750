@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <time.h>
+#include <math.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/ipc.h>
@@ -49,6 +50,25 @@ static int xioctl(int fd, unsigned long req, void *arg)
     int r;
     do { r = ioctl(fd, req, arg); } while (r == -1 && errno == EINTR);
     return r;
+}
+
+
+/* 色调映射：模拟 Android ISP 的高光软压缩。
+ * mainline 线性输出，>255 直接削顶 -> 太阳直射一片死白。
+ * 这里用软膝把 0.75 以上压进去，再把中间调提亮一点。 */
+static unsigned char tone_lut[256];
+static int tone_lut_ready = 0;
+
+static void build_tone_lut(void)
+{
+    for (int i = 0; i < 256; i++) {
+        float x = i / 255.0f;
+        if (x > 0.75f) x = 0.75f + 0.25f * tanhf((x - 0.75f) / 0.25f);
+        x = powf(x, 0.85f);
+        int v = (int)(x * 255.0f + 0.5f);
+        tone_lut[i] = v < 0 ? 0 : v > 255 ? 255 : v;
+    }
+    tone_lut_ready = 1;
 }
 
 static void yuv2rgb_row(const unsigned char *y, const unsigned char *uv,

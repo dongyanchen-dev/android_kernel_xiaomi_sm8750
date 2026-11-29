@@ -1,0 +1,14 @@
+--- a/drivers/bluetooth/btqca.c	2026-11-29 17:59:34.006275359 +0800
++++ b/drivers/bluetooth/btqca.c	2026-11-29 17:59:34.016616625 +0800
+@@ -833,9 +833,10 @@
+ 				 "qca/hmtbtfw%02x.tlv", rom_ver);
+ 			break;
+ 		case QCA_WCN7860:
++			/* WCN7860 是 Brahma 家族，用 brh* 固件（vendor 也这么用） */
+ 			config.type = ELF_TYPE_PATCH;
+ 			snprintf(config.fwname, sizeof(config.fwname),
+-				 "qca/gngbtfw%02x.mbn", rom_ver);
++				 "qca/brhbtfw%02x.mbn", rom_ver);
+ 			break;
+ 		default:
+ 			snprintf(config.fwname, sizeof(config.fwname),
