@@ -1,0 +1,83 @@
+# 系统相机 App（kylin-camera）在 mainline 上跑起来
+
+## 问题
+
+`kylin-camera` 启动即 SIGSEGV。用 openKylin 源码
+（`gitee.com/ubuntukylin/kylin-camera`）重新编译后定位到真正原因：
+
+```
+[kylincameralibs][NOTICE]: driver:qcom-camss capabilities:a5201000 mandatory:4000001
+[kylincameralibs][NOTICE]: /dev/video10 support streaming
+[kylincameralibs][ERROR] : Mandatory capability not available for device:/dev/video10
+[kylincameralibs][ERROR] : Cannot init device:/dev/video10  → 段错误
+```
+
+闭源的 `libkylincamera.so` 会选中 camss 的 **RDI 节点**（只有 MPLANE，
+没有 `V4L2_CAP_VIDEO_CAPTURE`），检查能力失败后**不跳过而是继续用**，
+然后空指针崩溃。Kylin 不提供这个库的源码包。
+
+## 解决：写一个 ABI 兼容的替代库
+
+`usr/kylincamera-shim/`：
+- `shim.h` —— 与厂商 `KylinCamera.h` 布局一致的镜像声明
+- `kylincamera_shim.cpp` —— 完整实现
+
+App 实际只引用 **13 个符号**（`nm -D` 确认），全部实现：
+
+```
+KylinCamera::{create, enum_device, fourcc, camera_log_init,
+              camera_set_param, camera_get_param, camera_get_mode,
+              camera_take_photo, camera_start_record, camera_stop_record,
+              camera_audio_init, camera_audio_disable,
+              camera_get_state, camera_display_mirror,
+              camera_record_mirror, camera_photo_mirror, 构造/析构}
+```
+
+关键实现点：
+
+1. **enum_device 自己选设备** —— 按 `/sys/class/video4linux/*/name`
+   找 `msm_vfe0_video3`（PIX 节点），跳过 RDI 节点
+2. **create 忽略调用方传入的设备名** —— App 会传 `/dev/video10`，
+   一律改用我们自己枚举的结果（这是崩溃的直接原因）
+3. **采集线程里降采样 4×** —— 12MP 全尺寸处理会让 UI 卡死
+4. **每帧 `invokeMethod(view, "update")`** —— 否则界面停在第一帧
+5. 色彩：RGB 域白平衡 + 官方 CCM（Q10）+ 色调映射，色度按 **VU** 顺序读
+
+## 构建
+
+```sh
+moc shim.h -o moc_shim.cpp
+g++ -shared -fPIC -O2 -o libkylincamera.so kylincamera_shim.cpp moc_shim.cpp \
+    -I. -I/usr/include/aarch64-linux-gnu/qt5/{QtCore,QtGui,QtWidgets,QtMultimedia} \
+    -lQt5Widgets -lQt5Gui -lQt5Core -lQt5Multimedia -lm
+```
+
+## 部署
+
+```sh
+# 备份原库
+sudo cp /usr/lib/aarch64-linux-gnu/libkylincamera.so{,.orig}
+sudo cp libkylincamera.so /usr/lib/aarch64-linux-gnu/
+sudo ldconfig
+
+# App 也从源码重编（原二进制同样依赖坏库的行为）
+sudo cp /usr/bin/kylin-camera{,.orig}
+sudo cp kylin-camera /usr/bin/
+```
+
+依赖：`qtmultimedia5-dev`、`libkf5windowsystem-dev` 因 libpulse 版本冲突
+无法正常安装，用 `apt-get download` + `dpkg -i --force-depends` 只取头文件。
+
+## 验证
+
+```
+进程存活: 1
+两帧差异: 2.30  → 实时刷新（不是冻结帧）
+画面: 绿色柜门 / 浅色地板 / 墙面，颜色正常
+```
+
+## 仍需完善
+
+- `camera_start_record` 目前是空实现（录像不可用）
+- 音频采集未接
+- 拍照（`camera_take_photo`）保存的是当前预览帧，非全分辨率

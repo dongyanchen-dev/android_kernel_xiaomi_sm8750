@@ -29,6 +29,7 @@
 #include <math.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <signal.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <linux/videodev2.h>
@@ -63,6 +64,10 @@ static const int ccm_rear[9]  = { 1732, -667, -40, -230, 1337, -82, -93, -989, 2
 static const int ccm_front[9] = { 1649, -375, -251, -245, 1525, -255, -169, -308, 1501 };
 static const int *g_ccm = ccm_rear;
 static float saturation = 1.0f;
+
+static volatile sig_atomic_t g_quit = 0;
+static Atom g_wm_delete;
+static void on_signal(int sig) { (void)sig; g_quit = 1; }
 
 static int sensor_fd = -1;
 static int vcm_fd = -1;
@@ -290,6 +295,12 @@ int main(int argc, char **argv)
     XSelectInput(dpy, win, KeyPressMask | ExposureMask | StructureNotifyMask);
     XMapWindow(dpy, win);
 
+    /* 点窗口关闭按钮或收到 SIGTERM 时走干净退出，避免留下坏的 pipeline */
+    g_wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
+    XSetWMProtocols(dpy, win, &g_wm_delete, 1);
+    signal(SIGTERM, on_signal);
+    signal(SIGINT, on_signal);
+
     XShmSegmentInfo shm;
     XImage *img = XShmCreateImage(dpy, DefaultVisual(dpy, scr), 24, ZPixmap,
                                   NULL, &shm, DST_W, DST_H);
@@ -353,7 +364,7 @@ int main(int argc, char **argv)
     unsigned long frames = 0;
     time_t t0 = time(NULL);
 
-    for (;;) {
+    for (; !g_quit; ) {
         struct v4l2_buffer b; memset(&b, 0, sizeof(b));
         memset(planes, 0, sizeof(planes));
         b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -431,6 +442,8 @@ int main(int argc, char **argv)
 
         while (XPending(dpy)) {
             XEvent e; XNextEvent(dpy, &e);
+            if (e.type == ClientMessage && (Atom)e.xclient.data.l[0] == g_wm_delete)
+                goto done;
             if (e.type == KeyPress) {
                 char k[8] = {0};
                 XLookupString(&e.xkey, k, sizeof(k), NULL, NULL);
