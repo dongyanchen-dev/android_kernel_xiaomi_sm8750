@@ -249,3 +249,54 @@ qtmultimedia5-dev  libkf5windowsystem-dev   # 这两个要 --force-depends 绕 l
 
 `scripts/build-volume-applet.sh` —— 从 `gitee.com/ubuntukylin/ukui-media` 拉源码后一键构建安装，
 原程序备份为 `ukui-volume-control-applet-qt.orig`。
+
+---
+
+## 设置面板「声音」页空白 —— 根因链（2026-11-30 02:15-06:00）
+
+### 结论：缺的是完整 UCM，不是 libpulse
+
+```
+设置面板 libaudio.so → MateMixer → (ALSA 后端 | Pulse 后端) → 两个都空
+                     → 因为 PA 没有 card（module-alsa-card "Failed to find a working profile"）
+                     → 因为没有可用的 UCM
+```
+
+### 已确认的事实
+
+| 检查项 | 结果 |
+|---|---|
+| `/usr/share/alsa/ucm2/conf.d/sm8750/` | ✅ 社区写的配置在（`HiFi.conf` 3543 字节，bluseliu50/yzddmr6 贡献） |
+| 但 `ucm2/ucm.conf`、`ucm2/lib/` | ❌ **系统 alsa-ucm-conf 包不完整，缺失** |
+| 系统 `libasound2` | **1.2.2**，只支持 UCM `Syntax 2/3`，我们配置是 `Syntax 4` |
+| openKylin 的 libasound2 | 也是 1.2.2 → 换包无效 |
+
+### 已做的尝试
+
+1. 自编 alsa-lib **1.2.12** → `/opt/alsa`（支持 Syntax 4）✅ 成功
+2. 下载官方 **alsa-ucm-conf 1.2.12** → `/opt/ucm2`（含 ucm.conf + lib/）✅ 成功
+3. 把设备配置放到 `/opt/ucm2/XiaomiPad8Pro/`，修正 `File "HiFi.conf"` 路径
+
+现在 `alsaucm` 能解析到 `HiFi.conf` 并读 device，但卡在两个后续问题：
+- `${CardId}` 变量在 1.2.12 未定义 → 已用 `sed` 替换为字面值
+- 替换后报 `failed to get list verbs: No such file or directory`（待查）
+
+### 最终要让设置面板工作的完整方案
+
+```
+1. alsa-lib 1.2.12 → /opt/alsa（已完成）
+2. alsa-ucm-conf 1.2.12 → /opt/ucm2（已完成）
+3. UCM 配置调试通过 alsaucm -c XiaomiPad8Pro list verbs 要能列出 HiFi verb
+4. 让 PA17 用这套 UCM 启动：ALSA_CONFIG_UCM2=/opt/ucm2 + LD_LIBRARY_PATH=/opt/alsa/lib
+5. PA 加载 module-udev-detect（或 module-alsa-card）→ 创建 card
+6. MateMixer 看到 card → 设置面板显示设备
+```
+
+**关键点**：必须让 **PA 进程本身**用新 alsa-lib + 新 UCM 启动，
+现有 PA17 是链接系统 alsa-lib 1.2.2 编的，看不到 Syntax 4 的 UCM。
+
+### 工作区
+
+- `/opt/alsa` — 自编 alsa-lib 1.2.12
+- `/opt/ucm2` — 官方 UCM 1.2.12 + 本机 sm8750 配置
+- `/opt/mm17` — 自编 libmatemixer（用 PA17 头，实测也看不到 sink）
