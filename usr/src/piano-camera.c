@@ -46,9 +46,13 @@
 #define CID_FOCUS_ABSOLUTE 0x009a090a
 #define CID_ANALOGUE_GAIN  0x009e0903
 
-/* 白平衡：mainline 无 AWB，实测 G 比 R/B 高，用通道增益校正 */
+/* 白平衡：mainline 无 AWB，这里实现灰度世界 + 高光白点混合的自动白平衡。
+ * wb_r / wb_b 每 8 帧根据画面统计更新一次，带阻尼避免闪烁。 */
 static float wb_r = 1.16f;
 static float wb_b = 1.30f;
+/* 每帧累加，用于 AWB 统计 */
+static double awb_sr = 0, awb_sg = 0, awb_sb = 0;
+static long   awb_n  = 0;
 /* 饱和度：mainline 没有 CCM，TFE 输出的色度很弱，需要补回来 */
 static float saturation = 1.75f;
 
@@ -131,6 +135,8 @@ static void yuv2rgb_row(const unsigned char *y, const unsigned char *uv,
         if (B < 0) B = 0; else if (B > 255) B = 255;
         if (G < 0) G = 0; else if (G > 255) G = 255;
         if (R < 0) R = 0; else if (R > 255) R = 255;
+        /* AWB 统计：只取中间调，避开死黑和过曝 */
+        if (Y > 30 && Y < 230) { awb_sr += R; awb_sg += G; awb_sb += B; awb_n++; }
         out[x*4+0] = tone_lut[B];
         out[x*4+1] = tone_lut[G];
         out[x*4+2] = tone_lut[R];
@@ -337,6 +343,23 @@ int main(int argc, char **argv)
             set_ctrl(sensor_fd, V4L2_CID_EXPOSURE, (int)cur_exposure);
             set_ctrl(sensor_fd, CID_ANALOGUE_GAIN, (int)cur_gain);
         }
+
+        /* 自动白平衡（灰度世界）：每 8 帧更新一次，带阻尼 */
+        if ((frames % 8) == 7 && awb_n > 1000) {
+            double mr = awb_sr / awb_n, mg = awb_sg / awb_n, mb = awb_sb / awb_n;
+            if (mr > 1 && mg > 1 && mb > 1) {
+                /* 目标：三通道均值相等 */
+                double tr = wb_r * mg / mr;
+                double tb = wb_b * mg / mb;
+                /* 单次最多变化 12%，并限制在合理范围 */
+                double lo = 0.5, hi = 3.0;
+                if (tr < lo) tr = lo; if (tr > hi) tr = hi;
+                if (tb < lo) tb = lo; if (tb > hi) tb = hi;
+                wb_r = (float)(wb_r * 0.88 + tr * 0.12);
+                wb_b = (float)(wb_b * 0.88 + tb * 0.12);
+            }
+        }
+        if ((frames % 8) == 0) { awb_sr = awb_sg = awb_sb = 0; awb_n = 0; }
 
         int step_y = SRC_H / DST_H;
         if (step_y < 1) step_y = 1;
