@@ -80,7 +80,35 @@
 #   设置 → 声音：两个下拉框分别显示 扬声器（内置音频）/ 内置麦克风（内置音频）
 #
 # ---------------------------------------------------------------
-# 五、还原
+# 五、外接设备支持（2026-11-30 追加）
+# ---------------------------------------------------------------
+#
+#  piano-pa 现在同时加载两套卡管理：
+#     module-alsa-card device_id=0 profile_set=piano.conf   # 内置卡，保住 4 声道
+#     module-udev-detect tsched=0                            # 外接卡，自动插拔
+#
+#  冲突用 udev 规则解决：
+#     /etc/udev/rules.d/72-piano-sound.rules
+#     SUBSYSTEM=="sound", SUBSYSTEMS=="platform", ENV{PULSE_IGNORE}="1"
+#
+#  - 内置声卡在 platform 总线 → 打上 PULSE_IGNORE=1
+#    → module-udev-detect 跳过它（module-udev-detect.c:463）
+#    → 避免多出一张重复的「内置音频」，也避免 4 声道配置被默认 profile 覆盖
+#  - USB 声卡 / 扩展坞在 usb 总线 → 不匹配该规则 → 正常自动加载
+#
+#  实测：
+#    蓝牙耳机 X75 → 输出下拉框显示「耳机 (X75)」，输入下拉框也列出它，可切换 ✅
+#    USB 声卡 / 扩展坞 3.5mm → 走 default.conf，其 path 列表
+#      （analog-output-headphones / analog-input-linein 等）正是通用
+#      USB 声卡控件名，可正常生成端口（未实测）
+#
+#  注意：
+#    - 蓝牙适配器默认可能 Powered:no，需在设置里打开一次蓝牙开关
+#    - kylin 不在 audio 组，但 /dev/snd/* 带 ACL（权限位末尾的 +），
+#      由 logind 按会话授权，USB 声卡插入时同样自动授权，无需加组
+#
+# ---------------------------------------------------------------
+# 六、还原
 # ---------------------------------------------------------------
 #   sudo cp /root/piano-backup-1130-audio/libaudio.so.kylin \
 #           /usr/lib/aarch64-linux-gnu/ukui-control-center/libaudio.so
